@@ -66,6 +66,11 @@ TEST(SpmvKernel, oneChannelPowerLawRows)
     checkSpmv(makePowerLawSparse(700, 600, 0.02, 1.5, 2), 1);
 }
 
+TEST(SpmvKernel, oneChannelFixedRowLengths)
+{
+    checkSpmv(makeFixedRowSparse(1500, 400, 0.02, 5), 1);
+}
+
 TEST(SpmvKernel, sixtyFourChannelGrid)
 {
     // 4 row partitions x 16 column partitions; only 8 column partitions get columns.
@@ -77,14 +82,27 @@ TEST(SpmvKernel, sixtyFourChannelPowerLaw)
     checkSpmv(makePowerLawSparse(2048, 2048, 0.01, 1.5, 4), 64);
 }
 
+TEST(SpmvKernel, sixtyFourChannelBlockSkew)
+{
+    checkSpmv(makeBlockSkewSparse(2048, 2048, 0.01, 1.5, 256, 6), 64);
+}
+
 // ---------------------------------------------------------------------------
-// Benchmark: SPMAC SpMV vs dense PIM GEMV (MAC) vs non-PIM host, on 64 channels.
+// Benchmark: SPMAC SpMV vs dense PIM GEMV (MAC) vs non-PIM host.
 //
 // Environment variables (all optional):
-//   SPMV_SIZES      e.g. "4096x4096,8192x8192"         (rows x cols)
+//   SPMV_SIZES      e.g. "4096x4096,8192x8192"          (rows x cols)
 //   SPMV_DENSITIES  e.g. "0.001,0.01,0.1"
-//   SPMV_DISTS      "uniform", "powerlaw", or both
+//   SPMV_DISTS      any of:
+//                     uniform        every entry nonzero with the same probability
+//                     fixedrows      every row has exactly the same number of nonzeros
+//                     powerlaw       row lengths follow a Pareto law (SPMV_ALPHA)
+//                     skew_moderate  block densities lognormal, SPMV_SIGMA_MODERATE
+//                     skew_heavy     block densities lognormal, SPMV_SIGMA_HEAVY
+//   SPMV_CHANNELS   1 or 64 (default 64); used for every measurement
 //   SPMV_ALPHA      Pareto shape for powerlaw rows (default 1.5)
+//   SPMV_SKEW_BLOCK block size for the skew cases (default 512)
+//   SPMV_SIGMA_MODERATE / SPMV_SIGMA_HEAVY  lognormal shapes (defaults 0.75 / 1.5)
 //   SPMV_CSV        output file (default spmv_bench.csv)
 //
 // Like PIMBenchFixture, every number excludes moving the matrix into DRAM: the
@@ -102,6 +120,11 @@ vector<string> splitList(const char* env, const string& dflt)
         if (!item.empty())
             out.push_back(item);
     return out;
+}
+
+double envDouble(const char* name, double dflt)
+{
+    return getenv(name) ? atof(getenv(name)) : dflt;
 }
 
 uint64_t runToIdle(shared_ptr<MultiChannelMemorySystem> mem)
@@ -126,9 +149,9 @@ uint64_t streamTraffic(shared_ptr<MultiChannelMemorySystem> mem, bool is_write, 
 }
 
 // Host reads inputs, then writes the output, as the existing GEMV bench does.
-uint64_t nonPimCycles(uint64_t read_bytes, uint64_t write_bytes)
+uint64_t nonPimCycles(int chans, uint64_t read_bytes, uint64_t write_bytes)
 {
-    auto mem = makeMem(64);
+    auto mem = makeMem(chans);
     BurstType bst;
     uint64_t addr = streamTraffic(mem, false, read_bytes, 0, &bst);
     uint64_t cycles = runToIdle(mem);
@@ -136,10 +159,10 @@ uint64_t nonPimCycles(uint64_t read_bytes, uint64_t write_bytes)
     return cycles + runToIdle(mem);
 }
 
-uint64_t denseGemvPimCycles(int m, int n)
+uint64_t denseGemvPimCycles(int chans, int m, int n)
 {
-    auto mem = makeMem(64);
-    auto kernel = make_shared<PIMKernel>(mem, 64, 1);
+    auto mem = makeMem(chans);
+    auto kernel = make_shared<PIMKernel>(mem, chans, 1);
     NumpyBurstType w, in;
     w.bShape = {(unsigned long)m, (unsigned long)(n / 16)};
     int in_tiles = (n / 16 + 7) / 8;
@@ -149,6 +172,25 @@ uint64_t denseGemvPimCycles(int m, int n)
     kernel->runPIM();
     return kernel->getCycle();
 }
+
+CsrMatrix makeMatrix(const string& dist, int m, int n, double d, double& block_cv)
+{
+    block_cv = 0;
+    int blk = (int)envDouble("SPMV_SKEW_BLOCK", 512);
+    if (dist == "uniform")
+        return makeUniformSparse(m, n, d, 42);
+    if (dist == "fixedrows")
+        return makeFixedRowSparse(m, n, d, 42);
+    if (dist == "powerlaw")
+        return makePowerLawSparse(m, n, d, envDouble("SPMV_ALPHA", 1.5), 42);
+    if (dist == "skew_moderate")
+        return makeBlockSkewSparse(m, n, d, envDouble("SPMV_SIGMA_MODERATE", 0.75), blk, 42,
+                                   &block_cv);
+    if (dist == "skew_heavy")
+        return makeBlockSkewSparse(m, n, d, envDouble("SPMV_SIGMA_HEAVY", 1.5), blk, 42,
+                                   &block_cv);
+    throw invalid_argument("unknown SPMV_DISTS entry: " + dist);
+}
 }  // namespace
 
 TEST(SpmvBench, sweep)
@@ -157,13 +199,13 @@ TEST(SpmvBench, sweep)
     vector<string> dens = splitList(getenv("SPMV_DENSITIES"),
                                     "0.001,0.002,0.005,0.01,0.02,0.05,0.1,0.2,0.3,0.5");
     vector<string> dists = splitList(getenv("SPMV_DISTS"), "uniform,powerlaw");
-    double alpha = getenv("SPMV_ALPHA") ? atof(getenv("SPMV_ALPHA")) : 1.5;
+    int chans = (int)envDouble("SPMV_CHANNELS", 64);
     string csv_path = getenv("SPMV_CSV") ? getenv("SPMV_CSV") : "spmv_bench.csv";
 
     ofstream csv(csv_path);
-    csv << "rows,cols,dist,density,nnz,row_len_cv,grid,lane_fill,padded_pairs,"
-           "spmac_reads,x_writes,crf_writes,pc_writes,flush_writes,"
-           "cyc_spmac,cyc_pim_gemv,cyc_host_dense,cyc_host_csr,"
+    csv << "channels,rows,cols,dist,density,nnz,row_len_cv,block_density_cv,grid,lane_fill,"
+           "channel_imbalance,padded_pairs,spmac_reads,x_writes,crf_writes,pc_writes,"
+           "flush_writes,cyc_spmac,cyc_pim_gemv,cyc_host_dense,cyc_host_csr,"
            "speedup_vs_pim_gemv,speedup_vs_host_csr,speedup_vs_host_dense"
         << endl;
 
@@ -171,44 +213,45 @@ TEST(SpmvBench, sweep)
     {
         int m = stoi(size.substr(0, size.find('x')));
         int n = stoi(size.substr(size.find('x') + 1));
-        uint64_t cyc_gemv = denseGemvPimCycles(m, n);
-        uint64_t cyc_host_dense = nonPimCycles((uint64_t)m * n * 2 + (uint64_t)n * 2, (uint64_t)m * 2);
-        cout << "[" << m << "x" << n << "] dense PIM GEMV " << cyc_gemv << " cycles, host dense "
-             << cyc_host_dense << " cycles" << endl;
+        uint64_t cyc_gemv = denseGemvPimCycles(chans, m, n);
+        uint64_t cyc_host_dense =
+            nonPimCycles(chans, (uint64_t)m * n * 2 + (uint64_t)n * 2, (uint64_t)m * 2);
+        cout << "[" << m << "x" << n << ", " << chans << " ch] dense PIM GEMV " << cyc_gemv
+             << " cycles, host dense " << cyc_host_dense << " cycles" << endl;
 
         for (const string& dist : dists)
             for (const string& dstr : dens)
             {
-                double d = stod(dstr);
+                double d = stod(dstr), block_cv;
                 auto t0 = chrono::steady_clock::now();
-                CsrMatrix a = (dist == "powerlaw") ? makePowerLawSparse(m, n, d, alpha, 42)
-                                                   : makeUniformSparse(m, n, d, 42);
+                CsrMatrix a = makeMatrix(dist, m, n, d, block_cv);
 
-                auto mem = makeMem(64);
-                auto kernel = make_shared<PIMKernel>(mem, 64, 1);
-                SpmvLayout layout(a, 64, getConfigParam(UINT, "NUM_PIM_BLOCKS"), false);
+                auto mem = makeMem(chans);
+                auto kernel = make_shared<PIMKernel>(mem, chans, 1);
+                SpmvLayout layout(a, chans, getConfigParam(UINT, "NUM_PIM_BLOCKS"), false);
                 SpmvStats st = kernel->executeSpmv(layout, spmvTestVector(n));
                 kernel->runPIM();
                 uint64_t cyc_spmac = kernel->getCycle();
 
                 // CSR on the host: FP16 values, 16-bit column indices, 32-bit row pointers, x.
                 uint64_t csr_bytes = a.nnz() * 4 + (uint64_t)(m + 1) * 4 + (uint64_t)n * 2;
-                uint64_t cyc_csr = nonPimCycles(csr_bytes, (uint64_t)m * 2);
+                uint64_t cyc_csr = nonPimCycles(chans, csr_bytes, (uint64_t)m * 2);
 
                 double secs =
                     chrono::duration<double>(chrono::steady_clock::now() - t0).count();
-                csv << m << "," << n << "," << dist << "," << d << "," << a.nnz() << ","
-                    << a.rowLengthCv() << "," << layout.rowParts << "x" << layout.colParts << ","
-                    << layout.laneFill() << "," << layout.paddedPairs << "," << st.reads << ","
-                    << st.xWrites << "," << st.crfWrites << "," << st.ctlWrites << ","
-                    << st.flushWrites << "," << cyc_spmac << "," << cyc_gemv << ","
-                    << cyc_host_dense << "," << cyc_csr << ","
+                csv << chans << "," << m << "," << n << "," << dist << "," << d << ","
+                    << a.nnz() << "," << a.rowLengthCv() << "," << block_cv << ","
+                    << layout.rowParts << "x" << layout.colParts << "," << layout.laneFill()
+                    << "," << layout.channelImbalance() << "," << layout.paddedPairs << ","
+                    << st.reads << "," << st.xWrites << "," << st.crfWrites << ","
+                    << st.ctlWrites << "," << st.flushWrites << "," << cyc_spmac << ","
+                    << cyc_gemv << "," << cyc_host_dense << "," << cyc_csr << ","
                     << (double)cyc_gemv / cyc_spmac << "," << (double)cyc_csr / cyc_spmac << ","
                     << (double)cyc_host_dense / cyc_spmac << endl;
                 cout << fixed << setprecision(3) << "  " << dist << " d=" << d
                      << " nnz=" << a.nnz() << " fill=" << layout.laneFill()
-                     << " spmac=" << cyc_spmac << " csr=" << cyc_csr
-                     << " vsGEMV=" << (double)cyc_gemv / cyc_spmac
+                     << " imbalance=" << layout.channelImbalance() << " spmac=" << cyc_spmac
+                     << " csr=" << cyc_csr << " vsGEMV=" << (double)cyc_gemv / cyc_spmac
                      << " vsCSR=" << (double)cyc_csr / cyc_spmac << " (" << secs << "s)"
                      << defaultfloat << endl;
             }

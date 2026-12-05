@@ -392,6 +392,10 @@ void PIMRank::doPIM(BusPacket* packet)
                     lastRepeatIdx_ = -1;
             }
 
+            if (cCmd.type_ == PIMCmdType::ADD || cCmd.type_ == PIMCmdType::MUL ||
+                cCmd.type_ == PIMCmdType::MAC || cCmd.type_ == PIMCmdType::MAD ||
+                cCmd.type_ == PIMCmdType::SPMAC)
+                aluOps += config.NUM_PIM_BLOCKS;
             for (int pimblock_id = 0; pimblock_id < config.NUM_PIM_BLOCKS; pimblock_id++)
             {
                 doPIMBlock(packet, cCmd, pimblock_id);

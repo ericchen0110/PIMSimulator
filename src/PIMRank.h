@@ -71,6 +71,7 @@ class PIMRank : public SimulatorObject
     ~PIMRank() {}
 
     void attachRank(Rank* r);
+    uint64_t aluOps = 0;  // block-level arithmetic instructions (16 FP16 lanes each)
     int getChanId() const;
     void setChanId(int id);
     int getRankId() const;

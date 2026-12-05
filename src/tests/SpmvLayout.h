@@ -138,6 +138,92 @@ inline CsrMatrix makePowerLawSparse(int m, int n, double density, double alpha, 
     return makeSparseFromRowLengths(m, n, lengths, rng);
 }
 
+// Every row has exactly round(density * n) nonzeros, in random columns.
+inline CsrMatrix makeFixedRowSparse(int m, int n, double density, uint32_t seed)
+{
+    mt19937 rng(seed);
+    vector<int> lengths(m, (int)lround(density * n));
+    return makeSparseFromRowLengths(m, n, lengths, rng);
+}
+
+// Block-level skew: the matrix is cut into blk x blk blocks, and each block gets its own
+// density, drawn from a lognormal distribution (shape sigma) and scaled so the whole matrix
+// averages `density`. Inside a block, entries are independent. Larger sigma = a few dense
+// blocks and many nearly empty ones. Block densities are capped at 1.
+inline CsrMatrix makeBlockSkewSparse(int m, int n, double density, double sigma, int blk,
+                                     uint32_t seed, double* block_cv = nullptr)
+{
+    mt19937 rng(seed);
+    int br = (m + blk - 1) / blk, bc = (n + blk - 1) / blk;
+    lognormal_distribution<double> w_dist(0.0, sigma);
+    vector<double> w(br * bc);
+    for (double& v : w) v = w_dist(rng);
+    double mean_w = accumulate(w.begin(), w.end(), 0.0) / w.size();
+
+    // Rescale so the capped densities still average `density`.
+    vector<double> p(w.size());
+    double scale = density / mean_w;
+    for (int iter = 0; iter < 50; iter++)
+    {
+        double total = 0;
+        for (size_t i = 0; i < w.size(); i++) total += (p[i] = min(1.0, w[i] * scale));
+        double avg = total / w.size();
+        if (avg <= 0 || fabs(avg - density) < 1e-4 * density || scale > 1e12)
+            break;
+        scale *= density / avg;
+    }
+    if (block_cv)
+    {
+        double mu = accumulate(p.begin(), p.end(), 0.0) / p.size(), var = 0;
+        for (double v : p) var += (v - mu) * (v - mu);
+        *block_cv = mu > 0 ? sqrt(var / p.size()) / mu : 0;
+    }
+
+    CsrMatrix a;
+    a.rows = m;
+    a.cols = n;
+    a.rowPtr.assign(m + 1, 0);
+    vector<char> used(n, 0);
+    vector<int> picked, pool;
+    for (int r = 0; r < m; r++)
+    {
+        for (int b = 0; b < bc; b++)
+        {
+            int c0 = b * blk, width = min(blk, n - c0);
+            int k = binomial_distribution<int>(width, p[(r / blk) * bc + b])(rng);
+            picked.clear();
+            if (k * 2 < width)
+            {
+                while ((int)picked.size() < k)
+                {
+                    int c = c0 + (int)(rng() % width);
+                    if (!used[c])
+                    {
+                        used[c] = 1;
+                        picked.push_back(c);
+                    }
+                }
+                for (int c : picked) used[c] = 0;
+            }
+            else
+            {
+                pool.resize(width);
+                iota(pool.begin(), pool.end(), c0);
+                for (int i = 0; i < k; i++) swap(pool[i], pool[i + rng() % (width - i)]);
+                picked.assign(pool.begin(), pool.begin() + k);
+            }
+            sort(picked.begin(), picked.end());
+            for (int c : picked)
+            {
+                a.colIdx.push_back(c);
+                a.vals.push_back(spmvTestValue(rng()));
+            }
+        }
+        a.rowPtr[r + 1] = (int)a.colIdx.size();
+    }
+    return a;
+}
+
 // How a sparse matrix is laid out across PIM channels, blocks, lanes and GRF_B slots.
 //
 // Each lane of each PIM block owns one matrix row (or one column segment of a row).
@@ -229,6 +315,14 @@ class SpmvLayout
     double laneFill() const
     {
         return paddedPairs ? (double)nnz / ((double)paddedPairs * numBlocks * kLanes) : 0;
+    }
+
+    // Busiest channel's pairs divided by the average; 1.0 = perfectly balanced.
+    double channelImbalance() const
+    {
+        uint64_t mx = 0;
+        for (const SpmvChannelPlan& cp : chans) mx = max(mx, cp.pairs);
+        return paddedPairs ? (double)mx * numChans / paddedPairs : 0;
     }
 
     int rows, cols, numChans, numBlocks;

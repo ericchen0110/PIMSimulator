@@ -43,6 +43,7 @@
 #include "MemorySystem.h"
 #include "SimulatorObject.h"
 #include "SparsePIM.h"
+#include "SparseSIMD.h"
 #include "SystemConfiguration.h"
 #include "Transaction.h"
 
@@ -87,6 +88,8 @@ class MultiChannelMemorySystem : public MemoryObject
     void submitSparsePIM(const SparsePIMJob& job, SparsePIMPolicy policy,
                          unsigned macLatency = 1);
     const SparsePIM* sparsePIM() const { return sparseEngine.get(); }
+    void submitSparseSIMD(const SparseSIMDImage&, const SparseSIMD::Options&);
+    const SparseSIMD* sparseSIMD() const { return simdEngine.get(); }
 
     bool willAcceptTransaction(uint64_t addr);
     bool willAcceptTransaction();
@@ -120,6 +123,7 @@ class MultiChannelMemorySystem : public MemoryObject
 
   private:
     std::unique_ptr<SparsePIM> sparseEngine;
+    std::unique_ptr<SparseSIMD> simdEngine;
     unsigned findChannelNumber(uint64_t addr);
     void actual_update();
 

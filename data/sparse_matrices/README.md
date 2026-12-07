@@ -36,8 +36,8 @@ vector, or output traffic. The opt-in memory-controller scheduler combines four 
 - FIFO order as the tie breaker.
 
 Normal transactions are unchanged, and the controller uses the original FIFO admission policy
-unless `MultiChannelMemorySystem::setSparseSchedulingEnabled(true)` is called. The sparse benchmark
-does this by default. Run the same suite with the baseline policy using:
+unless `MultiChannelMemorySystem::setSparseSchedulingEnabled(true)` is called. This integration keeps baseline scheduling by default. Enable the sparse policy with
+`SPMV_SCHEDULER=sparse`. Run the same suite with the baseline policy using:
 
 ```bash
 SPMV_SCHEDULER=baseline scripts/run_sparse_benchmarks.sh results/sparse_baseline.csv

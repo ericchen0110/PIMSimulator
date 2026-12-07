@@ -39,3 +39,6 @@ tags
 .sconsign.dblite
 bin
 
+
+# Optional standalone sparse mapping benchmark
+sparse_bench

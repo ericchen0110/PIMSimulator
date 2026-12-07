@@ -406,6 +406,7 @@ void MultiChannelMemorySystem::actual_update()
     }
 
     if (sparseEngine && sparseEngine->busy()) sparseEngine->update();
+    if (simdEngine && simdEngine->busy()) simdEngine->update();
 
     for (size_t i = 0; i < configuration->NUM_CHANS; i++)
     {
@@ -595,7 +596,7 @@ int MultiChannelMemorySystem::hasPendingTransactions()
     {
         num += chan->numOnTheFlyTransactions + chan->pendingTransactions.size();
     }
-    return num + (sparseEngine && sparseEngine->busy());
+    return num + (sparseEngine && sparseEngine->busy()) + (simdEngine && simdEngine->busy());
 }
 
 void MultiChannelMemorySystem::submitSparsePIM(const SparsePIMJob& job, SparsePIMPolicy policy,
@@ -607,6 +608,16 @@ void MultiChannelMemorySystem::submitSparsePIM(const SparsePIMJob& job, SparsePI
             if (rank->mode_ != dramMode::SB)
                 throw std::logic_error("Sparse PIM requires the legacy command engine to be in SB mode");
     sparseEngine.reset(new SparsePIM(*this, job, policy, macLatency));
+}
+
+void MultiChannelMemorySystem::submitSparseSIMD(const SparseSIMDImage& image,
+                                               const SparseSIMD::Options& options)
+{
+    if (hasPendingTransactions()) throw std::logic_error("Drain memory before submitting SIMD work");
+    for (const auto* channel : channels)
+        for (const auto* rank : *channel->ranks)
+            if (rank->mode_ != dramMode::SB) throw std::logic_error("Legacy PIM engine must be in SB mode");
+    simdEngine.reset(new SparseSIMD(*this, image, options));
 }
 
 bool MultiChannelMemorySystem::willAcceptTransaction(uint64_t addr)

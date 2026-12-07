@@ -346,9 +346,29 @@ void MemoryController::updateTransactionQueue()
     bool selectedRowHit = false;
     uint64_t selectedAge = 0;
 
-    for (size_t i = 0; i < transactionQueue.size(); i++)
+    // Only reorder an explicitly classified data epoch. Control/unlabelled
+    // requests and BAR markers are fences, including before command admission.
+    size_t reorderEnd = transactionQueue.size();
+    if (sparseSchedulingEnabled)
+        for (size_t i = 0; i < transactionQueue.size(); ++i)
+        {
+            const auto* request = transactionQueue[i];
+            if (request->sparseRequestType == NON_SPARSE || request->requestClass == RequestClass::PIM_CONTROL)
+            { reorderEnd = i == 0 ? 1 : i; break; }
+            if (request->tag.find("BAR") != std::string::npos)
+            { reorderEnd = i + 1; break; }
+        }
+
+    for (size_t i = 0; i < reorderEnd; i++)
     {
         Transaction* transaction = transactionQueue[i];
+        bool conflicting = false;
+        if (sparseSchedulingEnabled)
+            for (size_t earlier = 0; earlier < i; ++earlier)
+                if (transactionQueue[earlier]->address == transaction->address &&
+                    (transaction->transactionType == DATA_WRITE || transactionQueue[earlier]->transactionType == DATA_WRITE))
+                    conflicting = true;
+        if (conflicting) continue;
 
         // map address to rank,bank,row,col
         unsigned newTransactionChan, newTransactionRank, newTransactionBank, newTransactionRow,

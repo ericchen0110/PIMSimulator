@@ -1,0 +1,7 @@
+%%MatrixMarket matrix coordinate real symmetric
+% Small fixture required by the imported bank-mapping correctness test.
+3 3 4
+1 1 2
+1 2 1
+2 2 3
+2 3 4

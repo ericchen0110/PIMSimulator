@@ -7,7 +7,8 @@ backend="${SPMV_BACKEND:-host}"
 case "${backend}" in
     host) default_result="sparse_benchmark_results.csv" ;;
     pim) default_result="sparse_pim_results.csv" ;;
-    *) echo "SPMV_BACKEND must be host or pim" >&2; exit 1 ;;
+    combined) default_result="combined_sparse_results.csv" ;;
+    *) echo "SPMV_BACKEND must be host, pim, or combined" >&2; exit 1 ;;
 esac
 result_file="${1:-${repo_root}/results/${default_result}}"
 mkdir -p "$(dirname "${result_file}")"
@@ -20,11 +21,11 @@ if [[ "${SPMV_SKIP_BUILD:-0}" != 1 ]]; then
 fi
 
 if [[ "${backend}" == host ]]; then
-    header="group,name,pattern,format,system_config,rows,cols,nnz,density,stored_entries,cycles,reads,writes,active_channels,max_channel_transactions,average_channel_transactions,channel_imbalance,energy"
+    header="group,name,pattern,format,system_config,rows,cols,nnz,density,stored_entries,cycles,reads,writes,active_channels,max_channel_transactions,average_channel_transactions,channel_imbalance,energy,scheduler,sparse_scheduled,reordered,row_hit_admissions,starvation_promotions,average_queue_wait,activates,precharges"
     modes=(host)
     test_name="SparseMatrixBenchmark.configured_case"
     prefix="SPMV_RESULT,"
-else
+elif [[ "${backend}" == pim ]]; then
     header="group,name,pattern,case_format,execution_format,system_config,rows,cols,nnz,control,seed,mac_latency_cycles,physical_blocks,cycles,runtime_ns,reads,writes,macs,memory_wait_block_cycles,barrier_block_cycles,max_row_lead,estimated_dram_energy_pj,estimated_pim_energy_pj,estimated_total_energy_pj,estimated_average_power_mw,energy_model"
     case "${SPMV_PIM_CONTROL:-both}" in
         both) modes=(lockstep independent) ;;
@@ -33,6 +34,11 @@ else
     esac
     test_name="SparsePIMBenchmark.configured_case"
     prefix="SPMV_PIM_RESULT,"
+else
+    header="group,name,pattern,case_format,execution_format,precision,system_config,rows,cols,nnz,seed,mapping,control,gather,scheduler,mac_latency_cycles,setup_cycles,execution_cycles,readback_cycles,cycles,runtime_ns,reads,writes,activates,precharges,vector_macs,lane_macs,useful_macs,memory_wait_block_cycles,barrier_block_cycles,queue_wait_block_cycles,max_group_lead,tile_loads,tile_hits,input_reads,reordered,estimated_dram_energy_pj,estimated_pim_energy_pj,estimated_total_energy_pj,estimated_average_power_mw,energy_model"
+    modes=(combined)
+    test_name="CombinedSparseBenchmark.configured_case"
+    prefix="SPMV_COMBINED_RESULT,"
 fi
 printf '%s\n' "${header}" > "${result_file}"
 
@@ -53,6 +59,7 @@ while IFS=, read -r group name rows cols pattern nnz_per_row format system_confi
             SPMV_BLOCK_SIZE="${block_size}" \
             SPMV_SEED="${seed}" \
             SPMV_PIM_CONTROL="${mode}" \
+            SPMV_SWEEP="${SPMV_SWEEP:-1}" \
             ./sim --gtest_filter="${test_name}"
         )" || { printf '%s\n' "${run_output}" >&2; exit 1; }
         result_line="$(printf '%s\n' "${run_output}" | sed -n "s/^${prefix}//p")"

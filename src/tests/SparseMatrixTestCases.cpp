@@ -800,3 +800,221 @@ TEST(SparsePIMControl, energy_units_and_independent_control_cost)
     EXPECT_THROW(SparsePIMEnergyModel::load("/nonexistent/pim_energy_model"), std::invalid_argument);
 }
 } // namespace
+
+#include "SparseSIMD.h"
+namespace
+{
+struct CombinedResult
+{
+    SparseSIMD::Stats stats;
+    uint64_t cycles = 0, setup = 0, readback = 0, reordered = 0;
+    MemoryController::Activity activity;
+    double dramPJ = 0, pimPJ = 0;
+    std::string model;
+};
+
+CombinedResult runCombined(const SparseMatrixCSR& matrix, const BenchmarkSpec& spec,
+                           SparseMappingPolicy mapping, const SparseSIMD::Options& options,
+                           bool scheduling, bool groupRows = false)
+{
+    auto& db = ConfigurationDB::getDB(); db.initialize();
+    db.updatefromFile("ini/HBM2_samsung_2M_16B_x64.ini"); db.updatefromFile(spec.system_config);
+    const uint64_t rankMB = uint64_t(getConfigParam(UINT,"NUM_ROWS"))*getConfigParam(UINT,"NUM_COLS")*
+        getConfigParam(UINT,"NUM_BANKS")*getConfigParam(UINT,"JEDEC_DATA_BUS_BITS")/8/(1ULL<<20);
+    const unsigned channels = getConfigParam(UINT,"NUM_CHANS");
+    auto memory = std::make_shared<MultiChannelMemorySystem>(
+        "ini/HBM2_samsung_2M_16B_x64.ini",spec.system_config,".",spec.name+"_combined",rankMB*channels);
+    std::vector<fp16> x(matrix.numCols);
+    for (uint32_t col=0;col<matrix.numCols;++col)
+        x[col]=convertF2H(static_cast<float>(static_cast<int>(col%13)-6)/7.0f);
+    auto image=compileSparseSIMD(matrix,x,mapping,groupRows);
+    for (size_t block=0;block<image.partitions.size();++block)
+        for (size_t burst=0;burst<image.bursts[block].size();++burst)
+            EXPECT_TRUE(memory->addTransaction(true,
+                SparsePIM::bankAddress(image.partitions[block].storage,burst*32),&image.bursts[block][burst]));
+    drainSparseMemory(*memory);
+    CombinedResult result;
+    result.setup=memory->currentClockCycle;
+    const auto before=activitySnapshot(*memory);
+    const auto begin=memory->currentClockCycle;
+    memory->setSparseSchedulingEnabled(scheduling);
+    memory->submitSparseSIMD(image,options);
+    drainSparseMemory(*memory);
+    result.stats=memory->sparseSIMD()->stats();
+    // Readback is part of recurring SpMV time for every configuration.
+    const auto readBegin=memory->currentClockCycle;
+    std::vector<std::vector<BurstType>> outputs(image.partitions.size());
+    for (size_t id=0;id<image.partitions.size();++id) {
+        const auto& p=image.partitions[id]; outputs[id].resize(p.groups);
+        for (unsigned group=0;group<p.groups;++group)
+            EXPECT_TRUE(memory->addTransaction(false,SparsePIM::bankAddress(p.storage,p.storage.output+group*32ULL),&outputs[id][group]));
+    }
+    drainSparseMemory(*memory);
+    result.readback=memory->currentClockCycle-readBegin;
+    result.cycles=memory->currentClockCycle-begin;
+    const auto after=activitySnapshot(*memory);
+    result.activity.reads=after.reads-before.reads; result.activity.writes=after.writes-before.writes;
+    result.activity.activates=after.activates-before.activates;
+    result.activity.precharges=after.precharges-before.precharges; result.activity.refreshes=after.refreshes-before.refreshes;
+    const auto expected=sparseSIMDReference(matrix,x);
+    std::vector<unsigned> written(matrix.numRows,0);
+    for (size_t id=0;id<image.partitions.size();++id)
+        for (size_t local=0;local<image.partitions[id].rowIds.size();++local) {
+            const auto row=image.partitions[id].rowIds[local]; ++written[row];
+            EXPECT_FLOAT_EQ(convertH2F(outputs[id][local/16].fp16Data_[local%16]),convertH2F(expected[row])) << "row="<<row;
+        }
+    for (auto count : written) EXPECT_EQ(count,1U);
+    EXPECT_EQ(result.stats.usefulMacs,matrix.nnz());
+    EXPECT_EQ(result.stats.completedRows,matrix.numRows);
+    for (const auto* channel:memory->channels)
+        result.reordered+=channel->memoryController->getSparseSchedulerStats().reorderedTransactions;
+    const auto model=SparsePIMEnergyModel::load(envString("SPMV_COMBINED_ENERGY_MODEL",
+        "data/sparse_matrices/combined_energy_example.txt"));
+    const double ns=result.cycles*getConfigParam(FLOAT,"tCK");
+    result.dramPJ=model.dramPJ(result.activity,ns,channels*getConfigParam(UINT,"NUM_RANKS"));
+    SparsePIM::Stats events; events.macs=result.stats.laneMacs; events.instructions=result.stats.instructions;
+    result.pimPJ=model.pimPJ(events,ns,image.partitions.size(),options.control==SparsePIMPolicy::Independent)+
+        result.stats.gatherOps*16*model.gatherPJ+(scheduling?ns*channels*model.schedulerMW:0);
+    result.model=model.name;
+    return result;
+}
+
+void printCombined(const SparseMatrixCSR& matrix,const BenchmarkSpec& spec,
+                    SparseMappingPolicy mapping,const SparseSIMD::Options& options,
+                    bool scheduling,const CombinedResult& r, bool groupRows = false)
+{
+    const double ns=r.cycles*getConfigParam(FLOAT,"tCK");
+    std::cout<<std::setprecision(12)<<"SPMV_COMBINED_RESULT,"<<spec.group<<','<<spec.name<<','<<spec.pattern<<','
+        <<spec.format<<",tiled,FP16,"<<spec.system_config<<','<<matrix.numRows<<','<<matrix.numCols<<','<<matrix.nnz()<<','
+        <<spec.seed<<','<<(groupRows?"simd-aware":sparseMappingPolicyName(mapping))<<','
+        <<(options.control==SparsePIMPolicy::Independent?"independent":"lockstep")<<','
+        <<(options.gather?(options.demandGather?"adaptive":"on"):"off")<<','<<(scheduling?"sparse":"baseline")<<','<<options.macCycles<<','
+        <<r.setup<<','<<r.stats.cycles<<','<<r.readback<<','<<r.cycles<<','<<ns<<','<<r.activity.reads<<','
+        <<r.activity.writes<<','<<r.activity.activates<<','<<r.activity.precharges<<','<<r.stats.vectorMacs<<','
+        <<r.stats.laneMacs<<','<<r.stats.usefulMacs<<','<<r.stats.memoryWait<<','<<r.stats.barrierWait<<','
+        <<r.stats.queueWait<<','<<r.stats.maxGroupLead<<','<<r.stats.tileLoads<<','<<r.stats.tileHits<<','
+        <<r.stats.inputReads<<','<<r.reordered<<','<<r.dramPJ<<','<<r.pimPJ<<','<<r.dramPJ+r.pimPJ<<','
+        <<(ns?(r.dramPJ+r.pimPJ)/ns:0)<<','<<r.model<<std::endl;
+}
+
+TEST(CombinedSparseBenchmark, configured_case)
+{
+    const auto spec=specFromEnvironment();
+    ASSERT_GT(spec.rows,0U); ASSERT_GT(spec.cols,0U);
+    const auto original=makeMatrix(spec);
+    std::vector<SparseCOOEntry> entries;
+    for (uint32_t row=0;row<original.rows;++row)
+        for (uint32_t k=original.row_ptr[row];k<original.row_ptr[row+1];++k)
+            entries.push_back({row,original.col_idx[k],original.values[k]});
+    const auto matrix=SparseMatrixCSR::fromCOO(original.rows,original.cols,entries);
+    const bool sweep=envUnsigned("SPMV_SWEEP",0)!=0;
+    ASSERT_TRUE(envString("SPMV_CONTROL","independent")=="independent" || envString("SPMV_CONTROL","independent")=="lockstep");
+    ASSERT_TRUE(envString("SPMV_GATHER","adaptive")=="on" || envString("SPMV_GATHER","adaptive")=="off" ||
+                envString("SPMV_GATHER","adaptive")=="adaptive");
+    ASSERT_TRUE(envString("SPMV_SCHEDULER","baseline")=="baseline" || envString("SPMV_SCHEDULER","baseline")=="sparse");
+    const auto mappingNames=sweep?std::vector<std::string>{"contiguous","round-robin","bank-aware","simd-aware"}:
+        std::vector<std::string>{envString("SPMV_MAPPING","contiguous")};
+    for (const auto& name:mappingNames)
+        for (bool independent : sweep?std::vector<bool>{false,true}:std::vector<bool>{envString("SPMV_CONTROL","independent")=="independent"})
+            for (const auto& gather : sweep?(envString("SPMV_GATHER_MODES", "all")=="adaptive"?
+                    std::vector<std::string>{"adaptive"}:std::vector<std::string>{"off","on","adaptive"}):
+                    std::vector<std::string>{envString("SPMV_GATHER","adaptive")})
+                for (bool scheduling : sweep?std::vector<bool>{false,true}:std::vector<bool>{envString("SPMV_SCHEDULER","baseline")=="sparse"}) {
+                    const bool grouped=name=="simd-aware";
+                    const auto mapping=grouped?SparseMappingPolicy::BANK_AWARE:parseSparseMappingPolicy(name);
+                    SparseSIMD::Options options;
+                    options.control=independent?SparsePIMPolicy::Independent:SparsePIMPolicy::Lockstep;
+                    options.gather=gather!="off"; options.demandGather=gather=="adaptive"; options.macCycles=envUnsigned("SPMV_PIM_MAC_CYCLES",1);
+                    const auto result=runCombined(matrix,spec,mapping,options,scheduling,grouped);
+                    printCombined(matrix,spec,mapping,options,scheduling,result,grouped);
+                }
+
+}
+
+TEST(CombinedSparseControl, all_policies_handle_tiles_empty_rows_and_tails)
+{
+    std::vector<uint32_t> lengths(139);
+    for (unsigned row=0;row<lengths.size();++row) lengths[row]=row%17==0?139:row%7;
+    const auto matrix=SparseMatrixCSR::makeSynthetic(lengths,259,15);
+    BenchmarkSpec spec{"test","simd_edges",139,259,"uniform",1,"csr","system_hbm_1ch.ini",4,570};
+    uint64_t directReads[4][2][2] = {};
+    uint64_t tileReads[4][2][2] = {};
+    for (int candidate=0;candidate<4;++candidate)
+        for (bool independent:{false,true}) for (int gather=0;gather<3;++gather) for (bool scheduler:{false,true}) {
+            SparseSIMD::Options options; options.gather=gather!=0; options.demandGather=gather==2; options.macCycles=3;
+            options.control=independent?SparsePIMPolicy::Independent:SparsePIMPolicy::Lockstep;
+            const auto mapping=candidate==0?SparseMappingPolicy::CONTIGUOUS:candidate==1?SparseMappingPolicy::ROUND_ROBIN:SparseMappingPolicy::BANK_AWARE;
+            const auto result=runCombined(matrix,spec,mapping,options,scheduler,candidate==3);
+            EXPECT_EQ(result.stats.laneMacs,16*result.stats.vectorMacs);
+            if(gather==0) directReads[candidate][independent][scheduler]=result.stats.inputReads;
+            if(gather==1) tileReads[candidate][independent][scheduler]=result.stats.inputReads;
+            if(gather==2) {
+                EXPECT_LE(result.stats.inputReads,directReads[candidate][independent][scheduler]);
+                EXPECT_LE(result.stats.inputReads,tileReads[candidate][independent][scheduler]);
+            }
+            if(independent) { EXPECT_EQ(result.stats.barrierWait,0U); }
+        }
+}
+TEST(CombinedSparseControl, empty_matrix_has_defined_results)
+{
+    const auto matrix=SparseMatrixCSR::makeSynthetic({0,0,0,0,0},3,1);
+    BenchmarkSpec spec{"test","simd_zero",5,3,"uniform",1,"csr","system_hbm_1ch.ini",4,570};
+    SparseSIMD::Options options;
+    const auto result=runCombined(matrix,spec,SparseMappingPolicy::BANK_AWARE,options,true);
+    EXPECT_EQ(result.stats.vectorMacs,0U);
+    EXPECT_EQ(result.stats.completedRows,5U);
+}
+} // namespace
+
+namespace
+{
+TEST(CombinedSparseControl, scheduler_keeps_control_and_barrier_epochs_ordered)
+{
+    MultiChannelMemorySystem memory("ini/HBM2_samsung_2M_16B_x64.ini",
+        "system_hbm_1ch.ini",".","scheduler_fences",256);
+    SparsePIMPartition owner;
+    const auto hitAddress=SparsePIM::bankAddress(owner,0);
+    const auto missAddress=SparsePIM::bankAddress(owner,2048);
+    BurstType data;
+    auto warm=[&]() {
+        EXPECT_TRUE(memory.addTransaction(false,hitAddress,&data));
+        drainSparseMemory(memory);
+    };
+    auto check=[&](bool control) {
+        warm(); memory.setSparseSchedulingEnabled(true);
+        auto* first=new Transaction(DATA_READ,missAddress,control?"CONTROL":"BAR",&data,
+            control?RequestClass::PIM_CONTROL:RequestClass::MATRIX_INDEX);
+        first->setSparseMetadata(control?NON_SPARSE:SPARSE_INDEX,1);
+        auto* later=new Transaction(DATA_READ,hitAddress,"LATER",&data,RequestClass::DENSE_VECTOR);
+        later->setSparseMetadata(SPARSE_VECTOR,2);
+        EXPECT_TRUE(memory.addTransaction(first)); EXPECT_TRUE(memory.addTransaction(later));
+        auto& queued=memory.channels[0]->memoryController->transactionQueue;
+        ASSERT_EQ(queued.size(),2U);
+        // The later request is a ready row hit, but cannot jump the fence.
+        memory.update();
+        ASSERT_EQ(queued.size(),1U);
+        EXPECT_EQ(queued.front()->address,hitAddress);
+        drainSparseMemory(memory);
+    };
+    check(true); check(false);
+}
+} // namespace
+
+namespace
+{
+TEST(CombinedSparseControl, independent_simd_blocks_advance_multiple_groups_ahead)
+{
+    std::vector<uint32_t> lengths(512,1);
+    for(unsigned row=0;row<lengths.size();row+=8) lengths[row]=128;
+    auto matrix=SparseMatrixCSR::makeSynthetic(lengths,259,17);
+    BenchmarkSpec spec{"test","simd_ahead",512,259,"uniform",1,"csr","system_hbm_1ch.ini",4,570};
+    SparseSIMD::Options options; options.demandGather=true;
+    const auto independent=runCombined(matrix,spec,SparseMappingPolicy::ROUND_ROBIN,options,false);
+    options.control=SparsePIMPolicy::Lockstep;
+    const auto lockstep=runCombined(matrix,spec,SparseMappingPolicy::ROUND_ROBIN,options,false);
+    EXPECT_GT(independent.stats.maxGroupLead,1U);
+    EXPECT_LE(lockstep.stats.maxGroupLead,1U);
+    EXPECT_EQ(independent.stats.vectorMacs,lockstep.stats.vectorMacs);
+    EXPECT_EQ(independent.stats.laneMacs,lockstep.stats.laneMacs);
+}
+}

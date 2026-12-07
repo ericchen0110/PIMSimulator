@@ -17,6 +17,9 @@ SparsePIMEnergyModel SparsePIMEnergyModel::load(const std::string& filename)
         {"precharge_pj", &m.prechargePJ}, {"refresh_pj", &m.refreshPJ}, {"mac_pj", &m.macPJ},
         {"instruction_pj", &m.instructionPJ}, {"rank_mw", &m.rankMW},
         {"block_mw", &m.blockMW}, {"independent_control_mw", &m.independentMW}};
+    const size_t requiredFields = fields.size();
+    fields["gather_lane_pj"] = &m.gatherPJ;
+    fields["scheduler_channel_mw"] = &m.schedulerMW;
     std::set<std::string> seen;
     std::string line;
     while (std::getline(input, line))
@@ -35,7 +38,8 @@ SparsePIMEnergyModel SparsePIMEnergyModel::load(const std::string& filename)
             throw std::invalid_argument("Invalid energy coefficient: " + key);
         *fields.at(key) = parsed;
     }
-    if (seen.size() != fields.size() + 1 || m.name.empty() || m.name.find(',') != std::string::npos)
+    size_t optional = seen.count("gather_lane_pj") + seen.count("scheduler_channel_mw");
+    if (seen.size() != requiredFields + 1 + optional || m.name.empty() || m.name.find(',') != std::string::npos)
         throw std::invalid_argument("Energy model must name and specify every coefficient");
     return m;
 }

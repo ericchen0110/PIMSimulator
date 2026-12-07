@@ -1,5 +1,17 @@
 # PIMSimulator
 
+The `combined_sparse_optimizations` integration adds bank mapping, block-independent
+SIMD execution, indexed gather, and optional sparse scheduling in one measured path.
+Run a matched feature sweep with:
+
+```bash
+SPMV_BACKEND=combined scripts/run_sparse_benchmarks.sh results/combined_sparse_sweep.csv
+python3 scripts/summarize_combined_results.py results/combined_sparse_sweep.csv results/combined_sparse
+```
+
+See the combined-experiment section in [the control guide](docs/independent_pim_control.md)
+for model assumptions, options, and validation details.
+
 For the optional sparse lockstep/independent control experiment, benchmark commands,
 and energy-model assumptions, see [independent PIM control](docs/independent_pim_control.md).
 

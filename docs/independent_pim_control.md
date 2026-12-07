@@ -166,3 +166,165 @@ and energy unit conversion.
 Legacy kernel correctness and performance tests were also run. The pre-existing
 `PIMBenchFixture.add` threshold test reports 1.985965967x versus its required >2x;
 a pristine `dev` build reproduces exactly the same failure and cycle count.
+
+
+## Combined sparse SIMD experiment
+
+The `combined_sparse_optimizations` branch merges these source revisions:
+
+| Component | Source revision |
+|---|---|
+| Independent scalar control and harness | `76ce437` |
+| Bank-aware mapping, matrix utilities, instrumentation | `bb21cba` |
+| FP16 indexed gather and SPMAC | `f917691` |
+| Sparse-aware transaction scheduling | `549e4c2` |
+
+`dev` and `main` contain no hardware lane predication implementation in the
+available revisions. Lane predication is intentionally excluded here: every
+issued vector MAC executes all sixteen FP16 lanes, including padded lanes. The
+`lane_macs` and `useful_macs` columns expose that difference. Index high bits mark
+useful work for statistics only and do not gate execution.
+
+A new `SparseSIMD` controller connects the merged components in one execution
+path. Merely merging the source files would leave the original CRF-based gather
+and scalar control engines separate. The combined controller uses the existing
+`PIMBlock::gather` and FP16 `mac` arithmetic, with one independent state machine,
+accumulator, index vector, and eight-register vector window per block. It reads
+stored group/tile descriptors and packed index/value operands through the existing
+DRAM queues and timing. A group holds up to sixteen rows, one per SIMD lane. A
+vector tile spans 128 input elements. Tile registers belong to the block, so one
+block's refill cannot overwrite another block's operands. There is one outstanding
+request per block; all operand dependencies are enforced by actual callbacks.
+
+The fixed microprogram supports lockstep group/tile/nonzero-pair barriers or
+independent progress. It does not add arbitrary per-block execution of legacy CRF
+programs or a new internal PIM interconnect. Operand requests conservatively use
+the simulator's existing memory-controller/data-bus path. Legacy CRF execution,
+scalar sparse execution, and their tests remain available separately. The device
+layout is a tiled sparse representation compiled from CSR, not native execution
+of the case list's COO/ELL/BCSR formats.
+
+The fixture normalizes the seeded matrix to the shared FP16 CSR representation,
+compiles its static placement, loads actual bytes, submits one job, and advances
+time. It never selects a block's runtime instruction or issue cycle. Every output
+is read from simulated memory and checked against a sequential FP16 reference,
+with each original row owned exactly once. Useful MAC counts must equal nonzeros;
+all policies for one mapping execute the same padded vector MAC work.
+
+Four placement policies are tested: the bank branch's `contiguous`, `round-robin`,
+and greedy `bank-aware`, plus a SIMD-aware adaptation. `simd-aware` sorts rows by
+length, groups sixteen into lanes, and balances the groups using per-tile maximum
+lane work plus refill cost. Channel-first tie breaking spreads small jobs across
+channels. This avoids judging SIMD placement solely by summed scalar row costs.
+Mapping/preprocessing wall time is not simulated CPU time; setup DRAM cycles are
+recorded separately.
+
+Gather has three policies:
+
+- `off`: read the requested input elements from DRAM, coalescing duplicate burst
+  addresses within each vector operand. It does not charge sixteen duplicate
+  reads when lanes refer to the same burst.
+- `on`: fetch a complete 128-element input window into local GRF_A, then gather
+  per-lane operands using the merged hardware helper. A matching resident window
+  is reused across groups.
+- `adaptive`: retain the same 128-element capacity, but fetch only missing 32-byte
+  pieces referenced by the current indices. An eight-bit validity map prevents
+  reading unused pieces or refetching valid pieces. This is demand-loaded caching,
+  not lane predication or a hindsight choice based on benchmark results.
+
+The scheduler receives both the bank branch's `RequestClass` and the scheduler
+branch's `SparseRequestType`/dependency IDs. Merge resolutions retain these fields
+and per-request completion callbacks at every conversion to command/data packets.
+Scheduling is restricted to classified data epochs: unlabelled requests, control
+requests, and BAR tags fence transaction admission. Same-address writes cannot be
+overtaken by later aliases. Dependency-progress bonuses remain hints; block
+callbacks enforce real readiness. The gather branch's queue/barrier fixes and the
+bank branch's destruction-order correction are retained.
+
+Run the full sweep, assuming SCons and GoogleTest are installed:
+
+```bash
+SPMV_BACKEND=combined scripts/run_sparse_benchmarks.sh results/combined_sparse_sweep.csv
+python3 scripts/summarize_combined_results.py results/combined_sparse_sweep.csv results/combined_sparse
+```
+
+The sweep covers four mappings, two control policies, three gather modes, and two
+schedulers: 48 configurations per canonical case. `SPMV_SWEEP=0` runs one choice,
+using `SPMV_MAPPING`, `SPMV_CONTROL`, `SPMV_GATHER`, and `SPMV_SCHEDULER`. The
+single-run defaults are contiguous mapping, independent control, adaptive gather,
+and the baseline scheduler; measured rankings below identify the best fixed
+candidate across the canonical suite. `SPMV_GATHER_MODES=adaptive` restricts a
+sweep to adaptive gather. The normal `host` and scalar `pim` backends remain
+available. Host output now includes the scheduler branch's appended statistics;
+its first eighteen columns retain the original meanings. Host scheduling defaults
+to baseline in this integration and may be enabled explicitly.
+
+Recurring SpMV `cycles` includes device execution and result readback, consistently
+for all combined configurations; `setup_cycles` is separate. It assumes the
+compiled matrix and input vector are resident in DRAM. Moving a changed vector
+from the CPU and CPU preprocessing/reduction are not timed. Column partitioning
+and host partial-sum reduction are not required by this row-owned combined layout.
+The FP16 reference and timing boundary differ from the earlier scalar FP32
+experiment, so their speedups must not be multiplied or directly compared.
+
+`combined_energy_example.txt` adds explicit illustrative gather-per-lane and
+scheduler-per-channel costs to the prior event/static model. FP16 MAC energy is
+charged for all executed lanes, not just useful lanes. All physical block/rank
+static costs are included; no automatic power gating is assumed. These costs
+remain uncalibrated and cannot establish hardware power savings. The summary
+reports speed, total estimated energy, and average estimated power separately.
+
+The ranking uses round-robin/lockstep/no-gather/baseline-scheduler as a matched
+FP16 denominator. Each configuration must be present for every case, useful work
+must match, and arithmetic counts must remain constant when only control, gather,
+or scheduling changes. Fixed candidates are ranked by geometric-mean speedup;
+per-case winners are diagnostic and do not claim a free adaptive dispatcher.
+
+The original bank-mapping CLI is buildable with `BUILD_SPARSE_BENCH=1`. It remains
+a separate legacy FP16/host-gather baseline, not the combined engine. A missing
+symmetric Matrix Market fixture was supplied so its imported unit test can run.
+
+
+### Measured integration results
+
+All 1,440 measurements (48 configurations times 30 canonical cases) passed numeric
+output, row-ownership, and useful-MAC checks. The baseline is the combined FP16
+model with round-robin placement, lockstep control, no gather cache, and baseline
+memory scheduling. Ratios below use geometric means of per-case ratios.
+
+| Fixed profile | Speedup | Estimated energy reduction | Estimated average-power reduction |
+|---|---:|---:|---:|
+| Contiguous / independent / adaptive gather / baseline scheduler | 2.839x | 48.69% | -45.66% |
+| SIMD-aware / independent / adaptive gather / baseline scheduler | 2.686x | 70.56% | 20.94% |
+| Original bank-aware / independent / full-tile gather / sparse scheduler | 1.812x | 9.50% | -63.99% |
+
+The fastest fixed profile improved all thirty cases; individual speedups ranged
+from 1.045x to 14.922x. It is the single-run default. The sparse scheduler tied its
+execution time exactly and changed estimated energy only slightly, so baseline
+scheduling remains the simpler default. Per-case winners vary; the fixed winner
+does not win every case against every other candidate.
+
+The fastest profile consumes higher average estimated power despite lower total
+estimated energy. For the more favorable modeled energy/power tradeoff, run:
+
+```bash
+SPMV_BACKEND=combined SPMV_SWEEP=0 SPMV_MAPPING=simd-aware scripts/run_sparse_benchmarks.sh results/combined_energy_profile.csv
+```
+
+These energy/power values depend on uncalibrated coefficients and are not hardware
+measurements. No global hardware optimum is claimed; this is the best fixed
+configuration among the tested policies on this suite under the stated model.
+
+Saved artifacts are `results/combined_sparse_sweep.csv` (all measurements),
+`combined_sparse.ranking.csv` (fixed configurations), `combined_sparse.winners.csv`
+(per-case diagnostic winners), `combined_sparse.recommended.csv` (fixed-default
+comparisons), `combined_sparse.pareto.csv` (speed/estimated-energy frontier), and
+`combined_sparse_manifest.json` (source revisions, source/binary/config hashes,
+compiler, and measurement assumptions).
+
+Validation also passed all 48 edge-case combinations, demonstrated SIMD blocks
+advancing multiple groups ahead, and checked that control/barrier epochs are
+preserved by scheduler admission. The full merged regression run passed 33 of 34
+tests. The remaining `PIMBenchFixture.add` threshold failure is the same pre-existing
+1.985965967x result (3,349 PIM cycles) documented for pristine dev. Binary, static
+library, shared library, and the optional mapping CLI all build successfully.

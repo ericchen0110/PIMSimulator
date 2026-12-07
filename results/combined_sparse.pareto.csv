@@ -1,0 +1,3 @@
+mapping,control,gather,scheduler,geomean_speedup,estimated_geomean_energy_reduction_pct
+contiguous,independent,adaptive,sparse,2.8389174945711595,48.69378330843245
+simd-aware,independent,adaptive,baseline,2.685555814528539,70.56239797733585

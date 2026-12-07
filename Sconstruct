@@ -66,6 +66,12 @@ def build(target_name, base_path, build_flags):
                 CPPPATH=dependency_includes,
                 LIBPATH=dependency_libraries, LIBS=['gtest', 'pthread'])
 
+    if int(ARGUMENTS.get('BUILD_SPARSE_BENCH', 0)):
+        env.Program(target='sparse_bench',
+                    source=getSources("lib") + [joinpath(base_path["tools"], "sparse_bench/main.cc")],
+                    CPPPATH=dependency_includes, LIBPATH=dependency_libraries,
+                    LIBS=['gtest', 'pthread'])
+
     no_lib = ARGUMENTS.get('NO_LIBRARY', 0)
     if int(no_lib) == 0:
         lib_sources = getSources("lib")

@@ -39,3 +39,6 @@ tags
 .sconsign.dblite
 bin
 
+
+# Reproducible PageRank score vectors; CSV/JSON results retain their checksums.
+results/pagerank_*.f32

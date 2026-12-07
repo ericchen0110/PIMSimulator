@@ -34,6 +34,7 @@
 #include <iostream>
 #include <memory>
 #include <vector>
+#include <unordered_map>
 
 #include "BankState.h"
 #include "Burst.h"
@@ -63,6 +64,9 @@ class Bank
   private:
     // private member
     std::vector<std::shared_ptr<DataStruct>> rowEntries;
+    // Optional host-side lookup acceleration only; not a modeled DRAM cache.
+    bool indexedStorage;
+    std::unordered_map<uint64_t, std::shared_ptr<DataStruct>> rowIndex;
     ostream& dramsimLog;
     static std::shared_ptr<DataStruct> searchForRow(unsigned row, std::shared_ptr<DataStruct> head);
     unsigned numCols;

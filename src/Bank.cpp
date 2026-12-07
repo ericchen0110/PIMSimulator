@@ -31,6 +31,7 @@
 #include "Bank.h"
 
 #include <memory>
+#include <cstdlib>
 
 #include "BusPacket.h"
 
@@ -41,6 +42,8 @@ Bank::Bank(ostream& simLog)
     : currentState(simLog), rowEntries(getConfigParam(UINT, "NUM_COLS")), dramsimLog(simLog)
 {
     numCols = getConfigParam(UINT, "NUM_COLS");
+    const char* option = std::getenv("PIM_FAST_STORAGE");
+    indexedStorage = option && std::string(option) == "1";
 }
 
 /* The bank class is just a glorified sparse storage data structure
@@ -78,6 +81,13 @@ shared_ptr<Bank::DataStruct> Bank::searchForRow(unsigned row, shared_ptr<DataStr
 
 void Bank::read(BusPacket* busPacket)
 {
+    if (indexedStorage)
+    {
+        const uint64_t key = (uint64_t(busPacket->row) << 32) | busPacket->column;
+        const auto found = rowIndex.find(key);
+        if (found != rowIndex.end()) *(busPacket->data) = found->second->data;
+        return;
+    }
     shared_ptr<DataStruct> rowHeadNode = rowEntries[busPacket->column];
     shared_ptr<DataStruct> foundNode = NULL;
     if ((foundNode = Bank::searchForRow(busPacket->row, rowHeadNode)) == NULL)
@@ -104,7 +114,15 @@ void Bank::write(const BusPacket* busPacket)
     // head of the list we need to search
     shared_ptr<DataStruct> rowHeadNode = rowEntries[busPacket->column];
     shared_ptr<DataStruct> foundNode = NULL;
-    if ((foundNode = Bank::searchForRow(busPacket->row, rowHeadNode)) == NULL)
+    const uint64_t key = (uint64_t(busPacket->row) << 32) | busPacket->column;
+    if (indexedStorage)
+    {
+        const auto found = rowIndex.find(key);
+        if (found != rowIndex.end()) foundNode = found->second;
+    }
+    else
+        foundNode = Bank::searchForRow(busPacket->row, rowHeadNode);
+    if (foundNode == NULL)
     {
         // not found
         shared_ptr<DataStruct> newRowNode = make_shared<DataStruct>();
@@ -117,6 +135,7 @@ void Bank::write(const BusPacket* busPacket)
             newRowNode->data = *(busPacket->data);
         newRowNode->next = rowHeadNode;
         rowEntries[busPacket->column] = newRowNode;
+        if (indexedStorage) rowIndex.emplace(key, newRowNode);
     }
     else
     {

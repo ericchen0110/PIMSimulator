@@ -1,5 +1,16 @@
 # PIMSimulator
 
+For the real Stanford web-graph workload, run instructions, and measured control comparison,
+see [PageRank benchmarking](data/pagerank/README.md).
+
+This test runs PageRank, an algorithm for ranking webpages, on a real graph of
+Stanford webpages. Each iteration combines scores from pages linking to each
+page, producing a sparse matrix-vector calculation. Pages receive different
+numbers of links, so PIM blocks encounter uneven work and irregular memory
+access. This provides a practical test of independent block control on real data;
+the same dataset can support the team's other optimizations once they are
+connected to this benchmark's execution path.
+
 ## Contents
 
   [1. Overview](#1-overview)  

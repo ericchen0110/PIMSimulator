@@ -49,6 +49,12 @@ def build(target_name, base_path, build_flags):
         dependency_include_paths.append(joinpath(homebrew_gtest, 'include'))
         dependency_library_paths.append(joinpath(homebrew_gtest, 'lib'))
 
+    # Optional GoogleTest prefix, alongside existing Linux/Homebrew paths.
+    gtest_root = ARGUMENTS.get('GTEST_ROOT', '')
+    if gtest_root:
+        dependency_include_paths.append(joinpath(gtest_root, 'include'))
+        dependency_library_paths.append(joinpath(gtest_root, 'lib'))
+
     env.Append(CXXFLAGS=build_flags["CXXFLAGS"] + build_flags["gprof_option"])
     env.Append(LINKFLAGS=build_flags["LINKFLAGS"] + build_flags["gprof_option"])
 

@@ -1,0 +1,117 @@
+Note: Google Test filter = PageRankControl.*:PageRankBenchmark.*:PIMKernelFixture.*:SparseMatrixBaseline.*:SparseMatrixBenchmark.*
+[==========] Running 13 tests from 5 test suites.
+[----------] Global test environment set-up.
+[----------] 5 tests from PIMKernelFixture
+[ RUN      ] PIMKernelFixture.gemv_tree
+>>PIM Kernel Accuraccy Test
+  Weight data dimension : 4096x1024
+  Input data dimension : 1024
+  Output data dimension : 4096
+
+> Test Result
+  simulated output comparison via pre-calculated values
+> passed : 4096
+> failed : 0
+[       OK ] PIMKernelFixture.gemv_tree (2921 ms)
+[ RUN      ] PIMKernelFixture.gemv
+>>PIM Kernel Accuraccy Test
+  Weight data dimension : 4096x1024
+  Input data dimension : 1024
+  Output data dimension : 4096
+
+> Test Result
+  simulated output comparison via pre-calculated values
+> passed : 4096
+> failed : 0
+[       OK ] PIMKernelFixture.gemv (2692 ms)
+[ RUN      ] PIMKernelFixture.mul
+>>PIM Kernel Accuraccy Test
+  Input/output data dimension : 1048576
+
+> Test Result
+  simulated output comparison via pre-calculated values
+> passed : 1048576
+> failed : 0
+[       OK ] PIMKernelFixture.mul (1383 ms)
+[ RUN      ] PIMKernelFixture.add
+>>PIM Kernel Accuraccy Test
+  Input/output data dimension : 1048576
+
+> Test Result
+  simulated output comparison via pre-calculated values
+> passed : 1048576
+> failed : 0
+[       OK ] PIMKernelFixture.add (1405 ms)
+[ RUN      ] PIMKernelFixture.relu
+>>PIM Kernel Accuraccy Test
+  Input/output data dimension : 1048576
+
+> Test Result
+  simulated output comparison via pre-calculated values
+> passed : 1048576
+> failed : 0
+[       OK ] PIMKernelFixture.relu (1084 ms)
+[----------] 5 tests from PIMKernelFixture (9487 ms total)
+
+[----------] 5 tests from PageRankControl
+[ RUN      ] PageRankControl.host_storage_index_preserves_values_and_simulated_timing
+PAGERANK_SETUP,cycles=524
+PAGERANK_ITERATION,1,compute=17993,recurring=18626,reference_l1=3.07161e-08
+PAGERANK_ITERATION,2,compute=17840,recurring=18473,reference_l1=4.43362e-08
+PAGERANK_ITERATION,3,compute=17579,recurring=18212,reference_l1=4.4147e-08
+PAGERANK_SETUP,cycles=524
+PAGERANK_ITERATION,1,compute=17993,recurring=18626,reference_l1=3.07161e-08
+PAGERANK_ITERATION,2,compute=17840,recurring=18473,reference_l1=4.43362e-08
+PAGERANK_ITERATION,3,compute=17579,recurring=18212,reference_l1=4.4147e-08
+[       OK ] PageRankControl.host_storage_index_preserves_values_and_simulated_timing (80 ms)
+[ RUN      ] PageRankControl.loader_preserves_direction_self_links_and_counts
+[       OK ] PageRankControl.loader_preserves_direction_self_links_and_counts (0 ms)
+[ RUN      ] PageRankControl.reference_step_matches_hand_calculation
+[       OK ] PageRankControl.reference_step_matches_hand_calculation (0 ms)
+[ RUN      ] PageRankControl.dangling_and_isolated_vertices_match_reference_and_policies
+PAGERANK_SETUP,cycles=58
+PAGERANK_ITERATION,1,compute=256,recurring=345,reference_l1=1.92523e-08
+PAGERANK_ITERATION,2,compute=256,recurring=348,reference_l1=1.18756e-08
+PAGERANK_ITERATION,3,compute=256,recurring=348,reference_l1=1.94818e-08
+PAGERANK_ITERATION,4,compute=256,recurring=348,reference_l1=1.99238e-08
+PAGERANK_ITERATION,5,compute=256,recurring=348,reference_l1=2.97712e-08
+PAGERANK_SETUP,cycles=58
+PAGERANK_ITERATION,1,compute=247,recurring=325,reference_l1=1.92523e-08
+PAGERANK_ITERATION,2,compute=247,recurring=328,reference_l1=1.18756e-08
+PAGERANK_ITERATION,3,compute=247,recurring=328,reference_l1=1.94818e-08
+PAGERANK_ITERATION,4,compute=247,recurring=328,reference_l1=1.99238e-08
+PAGERANK_ITERATION,5,compute=247,recurring=328,reference_l1=2.97712e-08
+[       OK ] PageRankControl.dangling_and_isolated_vertices_match_reference_and_policies (2 ms)
+[ RUN      ] PageRankControl.all_dangling_vertices_remain_uniform
+PAGERANK_SETUP,cycles=30
+PAGERANK_ITERATION,1,compute=125,recurring=190,reference_l1=2.98023e-08
+PAGERANK_ITERATION,2,compute=125,recurring=190,reference_l1=2.98023e-08
+PAGERANK_ITERATION,3,compute=125,recurring=190,reference_l1=2.98023e-08
+[       OK ] PageRankControl.all_dangling_vertices_remain_uniform (0 ms)
+[----------] 5 tests from PageRankControl (83 ms total)
+
+[----------] 1 test from PageRankBenchmark
+[ RUN      ] PageRankBenchmark.configured_graph
+src/tests/PageRankTestCases.cpp:393: Skipped
+Set PAGERANK_GRAPH or use scripts/run_pagerank_benchmarks.sh
+
+[  SKIPPED ] PageRankBenchmark.configured_graph (0 ms)
+[----------] 1 test from PageRankBenchmark (0 ms total)
+
+[----------] 1 test from SparseMatrixBaseline
+[ RUN      ] SparseMatrixBaseline.csr_spmv_correctness
+SPMV_RESULT,smoke,csr_correctness,uniform,csr,system_hbm.ini,256,256,2048,0.03125,2048,680,2593,32,16,178,164.062,1.08495,0
+[       OK ] SparseMatrixBaseline.csr_spmv_correctness (26 ms)
+[----------] 1 test from SparseMatrixBaseline (26 ms total)
+
+[----------] 1 test from SparseMatrixBenchmark
+[ RUN      ] SparseMatrixBenchmark.configured_case
+SPMV_RESULT,smoke,default,uniform,csr,system_hbm.ini,256,256,2048,0.03125,2048,680,2593,32,16,178,164.062,1.08495,0
+[       OK ] SparseMatrixBenchmark.configured_case (25 ms)
+[----------] 1 test from SparseMatrixBenchmark (25 ms total)
+
+[----------] Global test environment tear-down
+[==========] 13 tests from 5 test suites ran. (9622 ms total)
+[  PASSED  ] 12 tests.
+[  SKIPPED ] 1 test, listed below:
+[  SKIPPED ] PageRankBenchmark.configured_graph

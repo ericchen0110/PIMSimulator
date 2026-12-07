@@ -1,0 +1,8 @@
+# Unit-test fixture, not a replacement for the real Stanford benchmark.
+# Nodes: 5 Edges: 5
+# Non-contiguous IDs test remapping; 40 has no outgoing edges; 50 has a self-link.
+10 20
+20 30
+30 10
+30 40
+50 50

@@ -1,0 +1,27 @@
+Note: Google Test filter = PageRankBenchmark.configured_graph
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from PageRankBenchmark
+[ RUN      ] PageRankBenchmark.configured_graph
+PAGERANK_SETUP,cycles=257457
+PAGERANK_PROGRESS,compute,cycles=5000000
+PAGERANK_PROGRESS,compute,cycles=10000000
+PAGERANK_PROGRESS,compute,cycles=15000000
+PAGERANK_PROGRESS,compute,cycles=20000000
+PAGERANK_ITERATION,1,compute=22183477,recurring=23705665,reference_l1=0.000018
+PAGERANK_PROGRESS,compute,cycles=5000000
+PAGERANK_PROGRESS,compute,cycles=10000000
+PAGERANK_PROGRESS,compute,cycles=15000000
+PAGERANK_PROGRESS,compute,cycles=20000000
+PAGERANK_ITERATION,2,compute=22183329,recurring=23705950,reference_l1=0.000016
+PAGERANK_PROGRESS,compute,cycles=5000000
+PAGERANK_PROGRESS,compute,cycles=10000000
+PAGERANK_PROGRESS,compute,cycles=15000000
+PAGERANK_PROGRESS,compute,cycles=20000000
+PAGERANK_ITERATION,3,compute=22183375,recurring=23704682,reference_l1=0.000013
+[       OK ] PageRankBenchmark.configured_graph (669367 ms)
+[----------] 1 test from PageRankBenchmark (669367 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (669367 ms total)
+[  PASSED  ] 1 test.

@@ -2,6 +2,7 @@
 
 For the optional sparse lockstep/independent control experiment, benchmark commands,
 and energy-model assumptions, see [independent PIM control](docs/independent_pim_control.md).
+For the real Stanford web-graph workload, see [PageRank benchmarking](data/pagerank/README.md).
 
 ## Contents
 

@@ -50,6 +50,11 @@ def build(target_name, base_path, build_flags):
         dependency_includes.append(joinpath(gtest_root, 'include'))
         dependency_libraries.append(joinpath(gtest_root, 'lib'))
 
+    homebrew_gtest = '/opt/homebrew/opt/googletest'
+    if os.path.isdir(homebrew_gtest):
+        dependency_includes.append(joinpath(homebrew_gtest, 'include'))
+        dependency_libraries.append(joinpath(homebrew_gtest, 'lib'))
+
     # add flags
     env = getFlags(env)
 

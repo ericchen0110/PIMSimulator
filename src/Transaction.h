@@ -49,6 +49,18 @@ enum TransactionType
     RETURN_DATA
 };
 
+// Optional semantic information used by sparse-aware memory scheduling.  Normal
+// callers leave this as NON_SPARSE and retain the original FIFO behaviour.
+enum SparseRequestType
+{
+    NON_SPARSE,
+    SPARSE_METADATA,
+    SPARSE_INDEX,
+    SPARSE_VALUE,
+    SPARSE_VECTOR,
+    SPARSE_OUTPUT
+};
+
 class Transaction
 {
     Transaction();
@@ -64,6 +76,8 @@ class Transaction
     // Optional device-owned completion; legacy transactions leave this empty.
     std::function<void()> onComplete;
     RequestClass requestClass;
+    SparseRequestType sparseRequestType = NON_SPARSE;
+    uint64_t sparseDependencyId = 0;
 
     friend ostream& operator<<(ostream& os, const Transaction& t);
     // functions
@@ -72,6 +86,12 @@ class Transaction
     Transaction(TransactionType transType, uint64_t addr, const std::string& str, BurstType* dat,
                 RequestClass requestClass = RequestClass::OTHER);
     Transaction(const Transaction& t);
+
+    void setSparseMetadata(SparseRequestType requestType, uint64_t dependencyId)
+    {
+        sparseRequestType = requestType;
+        sparseDependencyId = dependencyId;
+    }
 
     BusPacketType getBusPacketType()
     {

@@ -65,6 +65,15 @@ struct MemoryControllerSnapshot
 class MemoryController : public SimulatorObject
 {
   public:
+    struct SparseSchedulerStats
+    {
+        uint64_t sparseTransactions = 0;
+        uint64_t reorderedTransactions = 0;
+        uint64_t rowHitAdmissions = 0;
+        uint64_t starvationPromotions = 0;
+        uint64_t totalQueueWait = 0;
+    };
+
     // functions
     MemoryController(MemorySystem* ms, CSVWriter& csvOut_, ostream& simLog, Configuration& config);
     virtual ~MemoryController();
@@ -80,6 +89,11 @@ class MemoryController : public SimulatorObject
     bool WillAcceptTransaction();
     bool addBarrier();
     MemoryControllerSnapshot getStatsSnapshot() const;
+    void setSparseSchedulingEnabled(bool enabled);
+    bool isSparseSchedulingEnabled() const;
+    const SparseSchedulerStats& getSparseSchedulerStats() const;
+    uint64_t getTotalActivates() const;
+    uint64_t getTotalPrecharges() const;
 
     // Monotonic, independent of the existing epoch-reset statistics.
     struct Activity
@@ -131,6 +145,12 @@ class MemoryController : public SimulatorObject
     vector<unsigned> refreshCountdown, refreshCountdownBank;
     Configuration& config;
     MemoryControllerStats* memoryContStats;
+    bool sparseSchedulingEnabled;
+    SparseSchedulerStats sparseSchedulerStats;
+    map<uint64_t, unsigned> sparseDependencyProgress;
+    uint64_t lastSparseDependencyId;
+    uint64_t totalActivateCommands;
+    uint64_t totalPrechargeCommands;
 
   public:
     // energy values are per rank -- SST uses these directly, so make these public

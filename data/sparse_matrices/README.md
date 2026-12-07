@@ -23,3 +23,26 @@ HBM service time. Indirect vector accesses conservatively assume no host-cache h
 For optional autonomous PIM execution and matched lockstep/independent comparisons,
 see [independent PIM control](../../docs/independent_pim_control.md). The default
 host benchmark and canonical case list retain their original behavior.
+
+## Sparse-aware scheduling
+
+The benchmark labels transactions as sparse metadata, column index, matrix value, indirect input
+vector, or output traffic. The opt-in memory-controller scheduler combines four signals:
+
+- an open-row bonus to retain DRAM row-buffer locality;
+- metadata/index priority and a dependency-progress bonus for matching index/value/vector groups
+  when choosing among equally local requests;
+- request age, including a starvation override after 1024 controller cycles; and
+- FIFO order as the tie breaker.
+
+Normal transactions are unchanged, and the controller uses the original FIFO admission policy
+unless `MultiChannelMemorySystem::setSparseSchedulingEnabled(true)` is called. The sparse benchmark
+does this by default. Run the same suite with the baseline policy using:
+
+```bash
+SPMV_SCHEDULER=baseline scripts/run_sparse_benchmarks.sh results/sparse_baseline.csv
+```
+
+Scheduler results include reordered transactions, row-hit admissions, average controller queue
+wait, starvation promotions, and issued activate/precharge commands. These counters describe HBM
+request scheduling; the benchmark still computes the numerical SpMV reference on the host.

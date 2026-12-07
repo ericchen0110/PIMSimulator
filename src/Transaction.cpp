@@ -61,7 +61,10 @@ Transaction::Transaction(const Transaction& t)
       timeAdded(t.timeAdded),
       timeReturned(t.timeReturned),
       tag(t.tag),
-      requestClass(t.requestClass)
+      requestClass(t.requestClass),
+      sparseRequestType(t.sparseRequestType),
+      sparseDependencyId(t.sparseDependencyId),
+      onComplete(t.onComplete)
 {
     rowBufferPolicy = PIMConfiguration::getRowBufferPolicy();
 #ifndef NO_STORAGE

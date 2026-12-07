@@ -1,0 +1,72 @@
+<section id="pim-results-brief" data-viz-composition>
+  <div class="viz-controls">
+    <label class="form-label" for="pim-results-metric">Compare
+      <select class="form-select" id="pim-results-metric" disabled>
+        <option value="runtime">Runtime</option>
+        <option value="energy">Estimated energy</option>
+        <option value="power">Estimated average power</option>
+      </select>
+    </label>
+  </div>
+  <div data-viz-container></div>
+  <script type="application/json" data-viz-chart data-metric="runtime">
+    {
+      "id":"pim-profile-runtime",
+      "title":"Runtime versus baseline",
+      "description":"30 cases · geometric means · lower is better. Baseline = 100%. Energy and power use uncalibrated estimates.",
+      "summary":"The fastest fixed profile takes 35.2% of baseline time, and the lower-power candidate takes 37.2%. These correspond to speedups of 2.839 and 2.686 times respectively.",
+      "height":220,
+      "spec":{"type":"horizontalBar","y":"Profile","x":"Share of baseline","xLabel":"Share of baseline · lower is better","xDomain":[0,1.6],"showValues":true,"showLegend":false,"sortOrder":"original","valueFormat":{"style":"percent","maximumFractionDigits":1},"referenceLines":[{"axis":"x","value":1,"label":"Baseline"}]},
+      "columns":["Profile","Share of baseline"],
+      "rows":[["Fastest (2.84×)",0.3522469398678519],["Lower-power (2.69×)",0.3723623968603141]]
+    }
+  </script>
+  <script type="application/json" data-viz-chart data-metric="energy">
+    {
+      "id":"pim-profile-energy",
+      "title":"Estimated energy versus baseline",
+      "description":"30 cases · geometric means · lower is better. Baseline = 100%. Energy and power use uncalibrated estimates.",
+      "summary":"The fastest profile uses an estimated 51.3% of baseline energy; the lower-power candidate uses 29.4%. These estimates are not calibrated hardware measurements.",
+      "height":220,
+      "spec":{"type":"horizontalBar","y":"Profile","x":"Share of baseline","xLabel":"Share of baseline · lower is better","xDomain":[0,1.6],"showValues":true,"showLegend":false,"sortOrder":"original","valueFormat":{"style":"percent","maximumFractionDigits":1},"referenceLines":[{"axis":"x","value":1,"label":"Baseline"}]},
+      "columns":["Profile","Share of baseline"],
+      "rows":[["Fastest (2.84×)",0.5130711382255309],["Lower-power (2.69×)",0.29437602022664155]]
+    }
+  </script>
+  <script type="application/json" data-viz-chart data-metric="power">
+    {
+      "id":"pim-profile-power",
+      "title":"Estimated average power versus baseline",
+      "description":"30 cases · geometric means · lower is better. Baseline = 100%. Energy and power use uncalibrated estimates.",
+      "summary":"The fastest profile draws an estimated 145.7% of baseline average power; the lower-power candidate draws 79.1%. Finishing sooner can save energy while increasing average power.",
+      "height":220,
+      "spec":{"type":"horizontalBar","y":"Profile","x":"Share of baseline","xLabel":"Share of baseline · lower is better","xDomain":[0,1.6],"showValues":true,"showLegend":false,"sortOrder":"original","valueFormat":{"style":"percent","maximumFractionDigits":1},"referenceLines":[{"axis":"x","value":1,"label":"Baseline"}]},
+      "columns":["Profile","Share of baseline"],
+      "rows":[["Fastest (2.84×)",1.4565666302670544],["Lower-power (2.69×)",0.7905632327773787]]
+    }
+  </script>
+</section>
+<script type="module">
+  import { mountChart } from "https://persistent.oaistatic.com/plugins/visualize/charts/1.2.3/element.js";
+  const root = document.getElementById("pim-results-brief");
+  const select = root.querySelector("#pim-results-metric");
+  const configs = Object.fromEntries(Array.from(root.querySelectorAll("[data-viz-chart]")).map(el => [el.dataset.metric, JSON.parse(el.textContent)]));
+  const savedMetric = state => {
+    const value = state?.privateContent?.metric;
+    return Object.hasOwn(configs, value) ? value : "runtime";
+  };
+  select.value = savedMetric(window.openai?.widgetState);
+  const chart = mountChart(root.querySelector("[data-viz-container]"), configs[select.value]);
+  select.disabled = false;
+  select.addEventListener("change", () => {
+    chart.config = configs[select.value];
+    window.openai?.setWidgetState?.({ modelContent: { metric: select.value }, privateContent: { metric: select.value } })?.catch(() => {});
+  });
+  window.addEventListener("openai:set_globals", event => {
+    const state = event.detail?.globals?.widgetState;
+    if (state) {
+      select.value = savedMetric(state);
+      chart.config = configs[select.value];
+    }
+  });
+</script>

@@ -187,29 +187,24 @@ bool MemorySystem::addTransaction(bool isWrite, uint64_t addr, const std::string
     return addTransaction(trans);
 }
 
+// A barrier is a tag on the most recently added transaction. That transaction is the last
+// pending one if any are waiting, otherwise the last one in the controller's queue. (Before,
+// a barrier added while the controller queue was exactly full and nothing was pending was
+// silently dropped, so later commands could be reordered ahead of earlier ones.)
 bool MemorySystem::addBarrier()
 {
-    if (memoryController->WillAcceptTransaction())
+    if (pendingTransactions.size())
     {
-        return memoryController->addBarrier();
+        pendingTransactions.back()->tag += "BAR";
+        return true;
     }
-    else
-    {
-        if (pendingTransactions.size())
-        {
-            pendingTransactions.back()->tag += "BAR";
-            return true;
-        }
-        else
-        {
-            return false;
-        }
-    }
+    return memoryController->addBarrier();
 }
 
 bool MemorySystem::addTransaction(Transaction* trans)
 {
-    if (memoryController->WillAcceptTransaction())
+    // Keep arrival order: never let a new transaction overtake ones still waiting.
+    if (pendingTransactions.empty() && memoryController->WillAcceptTransaction())
     {
         return memoryController->addTransaction(trans);
     }

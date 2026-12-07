@@ -379,25 +379,51 @@ void Rank::sendToBank(BusPacket* packet)
     {
         case READ:
             if (mode_ == dramMode::SB)
+            {
+                energyEvents.hostReads++;
                 readSb(packet);
+            }
             else if (mode_ == dramMode::HAB_PIM && pimRank->isToggleCond(packet))
+            {
+                energyEvents.pimColumnOps++;
                 pimRank->doPIM(packet);
+            }
             else
+            {
+                if (pimRank->isReservedRA(packet->row))
+                    energyEvents.regReads++;
+                else
+                    energyEvents.habBankReads++;
                 pimRank->readHab(packet);
+            }
             packet->busPacketType = DATA;
             readReturnPacket.push_back(packet);
             readReturnCountdown.push_back(config.RL);
             break;
         case WRITE:
             if (mode_ == dramMode::SB)
+            {
+                energyEvents.hostWrites++;
                 writeSb(packet);
+            }
             else if (mode_ == dramMode::HAB_PIM && pimRank->isToggleCond(packet))
+            {
+                energyEvents.pimColumnOps++;
                 pimRank->doPIM(packet);
+            }
             else
+            {
+                if (pimRank->isReservedRA(packet->row))
+                    energyEvents.regWrites++;
+                else
+                    energyEvents.habBankWrites++;
                 pimRank->writeHab(packet);
+            }
             delete (packet);
             break;
         case ACTIVATE:
+            if (!pimRank->isReservedRA(packet->row))
+                energyEvents.bankActivations += (mode_ == dramMode::SB) ? 1 : config.NUM_BANKS / 2;
             if (DEBUG_CMD_TRACE)
             {
                 PRINTC(getModeColor(), OUTLOG_ALL("ACTIVATE") << " tag : " << packet->tag);
@@ -456,6 +482,7 @@ void Rank::sendToBank(BusPacket* packet)
             break;
 
         case REF:
+            energyEvents.refreshes++;
             refreshWaiting = false;
             if (DEBUG_CMD_TRACE)
             {

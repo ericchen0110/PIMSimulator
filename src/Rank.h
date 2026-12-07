@@ -48,6 +48,21 @@ namespace DRAMSim
 {
 class MemoryController;  // forward declaration
 class PIMRank;           // forward declaration
+// Command counts used by the energy model in tests/SparseMatrixTestCases.cpp. Each entry
+// counts commands as the DRAM receives them, split by where the data goes.
+struct DramEnergyEvents
+{
+    uint64_t hostReads = 0;        // single-bank READ: bank -> channel I/O -> host
+    uint64_t hostWrites = 0;       // single-bank WRITE: host -> channel I/O -> bank
+    uint64_t pimColumnOps = 0;     // all-bank column command executed by the PIM units
+    uint64_t regReads = 0;         // all-bank READ of a PIM register row, returned to host
+    uint64_t regWrites = 0;        // all-bank WRITE into PIM registers (GRF, CRF, control)
+    uint64_t habBankReads = 0;     // all-bank READ of a data row outside PIM execution
+    uint64_t habBankWrites = 0;    // all-bank WRITE of a data row outside PIM execution
+    uint64_t bankActivations = 0;  // banks opened by ACT (1 in SB mode, NUM_BANKS/2 all-bank)
+    uint64_t refreshes = 0;
+};
+
 class Rank : public SimulatorObject
 {
   private:
@@ -94,6 +109,8 @@ class Rank : public SimulatorObject
 
     vector<Bank> banks;
     vector<BankState> bankStates;
+
+    DramEnergyEvents energyEvents;
 
     dramMode mode_;
     bool abmr1Even_, abmr1Odd_, abmr2Even_, abmr2Odd_, sbmr1_, sbmr2_;

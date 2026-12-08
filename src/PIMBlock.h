@@ -13,6 +13,7 @@
 #ifndef __PIM_BLOCK_HPP__
 #define __PIM_BLOCK_HPP__
 
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -44,6 +45,10 @@ class PIMBlock
     void gather(BurstType& dstBst) const;
     void add(BurstType& dstBst, BurstType& src0Bst, BurstType& src1Bst);
     void mac(BurstType& dstBst, BurstType& src0Bst, BurstType& src1Bst);
+    unsigned macFP16(BurstType& accumulator, const BurstType& lhs, const BurstType& rhs,
+                     bool predication);
+    unsigned macFP16(std::array<float, 16>& accumulator, const BurstType& lhs,
+                     const BurstType& rhs, bool predication);
     void mul(BurstType& dstBst, BurstType& src0Bst, BurstType& src1Bst);
     void mad(BurstType& dstBst, BurstType& src0Bst, BurstType& src1Bst, BurstType& src2Bst);
 

@@ -42,3 +42,6 @@ bin
 
 # Optional standalone sparse mapping benchmark
 sparse_bench
+
+# Per-run real workload benchmark outputs
+/results/real_sparse/

@@ -179,11 +179,10 @@ The `combined_sparse_optimizations` branch merges these source revisions:
 | FP16 indexed gather and SPMAC | `f917691` |
 | Sparse-aware transaction scheduling | `549e4c2` |
 
-`dev` and `main` contain no hardware lane predication implementation in the
-available revisions. Lane predication is intentionally excluded here: every
-issued vector MAC executes all sixteen FP16 lanes, including padded lanes. The
-`lane_macs` and `useful_macs` columns expose that difference. Index high bits mark
-useful work for statistics only and do not gate execution.
+The recorded 48-configuration sweep executes all sixteen lanes per vector MAC.
+Index high bits mark structural entries for the `useful_macs` count. The
+[real-workload runner](real_sparse_benchmarks.md) also exposes an isolated
+zero-operand predication profile from `origin/skip-inactive-lane` (`acbaa75`).
 
 A new `SparseSIMD` controller connects the merged components in one execution
 path. Merely merging the source files would leave the original CRF-based gather

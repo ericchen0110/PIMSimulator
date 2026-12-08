@@ -12,6 +12,9 @@ python3 scripts/summarize_combined_results.py results/combined_sparse_sweep.csv 
 See the combined-experiment section in [the control guide](docs/independent_pim_control.md)
 for model assumptions, options, and validation details.
 
+Run paired benchmarks on Stanford PageRank, Luxembourg, and the six real matrices
+in `test_files/` with [the real-workload runner](docs/real_sparse_benchmarks.md).
+
 For the optional sparse lockstep/independent control experiment, benchmark commands,
 and energy-model assumptions, see [independent PIM control](docs/independent_pim_control.md).
 

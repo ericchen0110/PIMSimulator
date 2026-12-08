@@ -148,14 +148,28 @@ SparseSIMDImage DRAMSim::compileSparseSIMD(const SparseMatrixCSR& matrix,
     return image;
 }
 
-std::vector<fp16> DRAMSim::sparseSIMDReference(const SparseMatrixCSR& matrix,
-                                             const std::vector<fp16>& x)
+namespace
 {
-    std::vector<fp16> y(matrix.numRows, convertF2H(0));
+template <typename Accumulator>
+std::vector<fp16> referenceMultiply(const SparseMatrixCSR& matrix, const std::vector<fp16>& x)
+{
+    std::vector<fp16> y(matrix.numRows);
     for (uint32_t row = 0; row < matrix.numRows; ++row)
+    {
+        Accumulator sum = static_cast<Accumulator>(0.0f);
         for (uint32_t k = matrix.rowPtr[row]; k < matrix.rowPtr[row+1]; ++k)
-            y[row] = y[row] + matrix.values[k] * x[matrix.columnIndices[k]];
+            sum = sum + static_cast<Accumulator>(matrix.values[k]) *
+                        static_cast<Accumulator>(x[matrix.columnIndices[k]]);
+        y[row] = static_cast<fp16>(sum);
+    }
     return y;
+}
+}
+
+std::vector<fp16> DRAMSim::sparseSIMDReference(const SparseMatrixCSR& matrix,
+                                             const std::vector<fp16>& x, bool fp32Accumulation)
+{
+    return fp32Accumulation ? referenceMultiply<float>(matrix, x) : referenceMultiply<fp16>(matrix, x);
 }
 
 SparseSIMD::SparseSIMD(MultiChannelMemorySystem& mem, const SparseSIMDImage& image,
@@ -226,9 +240,11 @@ void SparseSIMD::advance(size_t id)
     switch (b.pc)
     {
         case PC::Group:
-            request(id,p.headers+b.group*32ULL,false,SPARSE_METADATA,[](Block& s) {
+            request(id,p.headers+b.group*32ULL,false,SPARSE_METADATA,[this](Block& s) {
                 s.tiles=s.buffer.u32Data_[0]; s.records=offsetOf(s.buffer);
-                s.tile=0; s.accumulator=BurstType();
+                s.tile=0;
+                if (options.fp32Accumulation) s.wideAccumulator.fill(0.0f);
+                else s.accumulator=BurstType();
                 s.pc=s.tiles?PC::Tile:PC::GroupBarrier;
             }); break;
         case PC::Tile:
@@ -302,8 +318,11 @@ void SparseSIMD::advance(size_t id)
             }); break;
         case PC::Mac:
             if (cycle<b.ready) break;
-            b.alu.mac(b.accumulator,b.values,b.operands);
-            ++stats_.vectorMacs; stats_.laneMacs+=16; ++stats_.instructions; ++b.serial;
+            stats_.laneMacs += options.fp32Accumulation
+                ? b.alu.macFP16(b.wideAccumulator, b.values, b.operands, options.lanePredication)
+                : b.alu.macFP16(b.accumulator, b.values, b.operands, options.lanePredication);
+            if (options.lanePredication) stats_.predicationChecks += 16;
+            ++stats_.vectorMacs; ++stats_.instructions; ++b.serial;
             for (unsigned lane=0; lane<16; ++lane)
                 stats_.usefulMacs += (b.alu.idx.u16Data_[lane]&0x8000)!=0;
             b.pc=++b.pair==b.pairs?PC::TileBarrier:PC::PairBarrier;
@@ -311,7 +330,11 @@ void SparseSIMD::advance(size_t id)
         case PC::PairBarrier: case PC::TileBarrier: case PC::GroupBarrier:
             ++stats_.barrierWait; break;
         case PC::Store:
-            b.buffer=b.accumulator;
+            if (options.fp32Accumulation)
+                for (unsigned lane = 0; lane < b.wideAccumulator.size(); ++lane)
+                    b.buffer.fp16Data_[lane] = convertF2H(b.wideAccumulator[lane]);
+            else
+                b.buffer=b.accumulator;
             request(id,p.storage.output+b.group*32ULL,true,SPARSE_OUTPUT,[](Block& s) { s.pc=PC::Next; });
             break;
         case PC::Next:

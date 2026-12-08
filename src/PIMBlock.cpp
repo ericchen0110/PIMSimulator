@@ -21,6 +21,26 @@
 
 using namespace DRAMSim;
 
+namespace
+{
+template <typename Accumulator>
+unsigned accumulateFP16(Accumulator* accumulator, const BurstType& lhs, const BurstType& rhs,
+                        bool predication)
+{
+    const auto zero = convertF2H(0.0f);
+    unsigned executed = 0;
+    for (unsigned lane = 0; lane < 16; ++lane)
+    {
+        if (predication && (lhs.fp16Data_[lane] == zero || rhs.fp16Data_[lane] == zero))
+            continue;
+        accumulator[lane] = static_cast<Accumulator>(lhs.fp16Data_[lane]) *
+                            static_cast<Accumulator>(rhs.fp16Data_[lane]) + accumulator[lane];
+        ++executed;
+    }
+    return executed;
+}
+}
+
 void PIMBlock::add(BurstType& dstBst, BurstType& src0Bst, BurstType& src1Bst)
 {
     if (pimPrecision_ == FP16)
@@ -65,13 +85,7 @@ void PIMBlock::mac(BurstType& dstBst, BurstType& src0Bst, BurstType& src1Bst)
 {
     if (pimPrecision_ == FP16)
     {
-        for (int i = 0; i < 16; i++)
-        {
-            dstBst.fp16Data_[i] = src0Bst.fp16Data_[i] * src1Bst.fp16Data_[i] + dstBst.fp16Data_[i];
-        }
-
-        DEBUG("MAC " << src0Bst.hexToStr2() << "*+" << src1Bst.hexToStr2() << ""
-                     << dstBst.hexToStr2());
+        macFP16(dstBst, src0Bst, src1Bst, false);
     }
     else if (pimPrecision_ == FP32)
     {
@@ -82,6 +96,20 @@ void PIMBlock::mac(BurstType& dstBst, BurstType& src0Bst, BurstType& src1Bst)
     }
     else
         dstBst = src0Bst * src1Bst + dstBst;
+}
+
+unsigned PIMBlock::macFP16(BurstType& accumulator, const BurstType& lhs, const BurstType& rhs,
+                           bool predication)
+{
+    const auto executed = accumulateFP16(accumulator.fp16Data_, lhs, rhs, predication);
+    DEBUG("MAC " << lhs.hexToStr2() << "*+" << rhs.hexToStr2() << accumulator.hexToStr2());
+    return executed;
+}
+
+unsigned PIMBlock::macFP16(std::array<float, 16>& accumulator, const BurstType& lhs,
+                           const BurstType& rhs, bool predication)
+{
+    return accumulateFP16(accumulator.data(), lhs, rhs, predication);
 }
 
 void PIMBlock::mad(BurstType& dstBst, BurstType& src0Bst, BurstType& src1Bst, BurstType& src2Bst)

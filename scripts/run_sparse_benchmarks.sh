@@ -35,7 +35,7 @@ elif [[ "${backend}" == pim ]]; then
     test_name="SparsePIMBenchmark.configured_case"
     prefix="SPMV_PIM_RESULT,"
 else
-    header="group,name,pattern,case_format,execution_format,precision,system_config,rows,cols,nnz,seed,mapping,control,gather,scheduler,mac_latency_cycles,setup_cycles,execution_cycles,readback_cycles,cycles,runtime_ns,reads,writes,activates,precharges,vector_macs,lane_macs,useful_macs,memory_wait_block_cycles,barrier_block_cycles,queue_wait_block_cycles,max_group_lead,tile_loads,tile_hits,input_reads,reordered,estimated_dram_energy_pj,estimated_pim_energy_pj,estimated_total_energy_pj,estimated_average_power_mw,energy_model"
+    header="group,name,pattern,case_format,execution_format,precision,system_config,rows,cols,nnz,seed,mapping,control,gather,scheduler,mac_latency_cycles,setup_cycles,execution_cycles,readback_cycles,cycles,runtime_ns,reads,writes,activates,precharges,vector_macs,lane_macs,useful_macs,memory_wait_block_cycles,barrier_block_cycles,queue_wait_block_cycles,max_group_lead,tile_loads,tile_hits,input_reads,reordered,estimated_dram_energy_pj,estimated_pim_energy_pj,estimated_total_energy_pj,estimated_average_power_mw,energy_model,lane_predication,predication_checks"
     modes=(combined)
     test_name="CombinedSparseBenchmark.configured_case"
     prefix="SPMV_COMBINED_RESULT,"

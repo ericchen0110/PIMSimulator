@@ -801,6 +801,7 @@ TEST(SparsePIMControl, energy_units_and_independent_control_cost)
 }
 } // namespace
 
+#include "PageRankGraph.h"
 #include "SparseSIMD.h"
 namespace
 {
@@ -813,57 +814,110 @@ struct CombinedResult
     std::string model;
 };
 
+std::unique_ptr<MultiChannelMemorySystem> makeCombinedMemory(const BenchmarkSpec& spec)
+{
+    const std::string device = "ini/HBM2_samsung_2M_16B_x64.ini";
+    auto& db = ConfigurationDB::getDB();
+    db.initialize();
+    db.updatefromFile(device);
+    db.updatefromFile(spec.system_config);
+    const uint64_t rankMB = uint64_t(getConfigParam(UINT, "NUM_ROWS")) * getConfigParam(UINT, "NUM_COLS") *
+        getConfigParam(UINT, "NUM_BANKS") * getConfigParam(UINT, "JEDEC_DATA_BUS_BITS") / 8 / (1ULL << 20);
+    return std::make_unique<MultiChannelMemorySystem>(
+        device, spec.system_config, ".", spec.name + "_combined",
+        rankMB * getConfigParam(UINT, "NUM_CHANS"));
+}
+
+enum class CombinedWriteRange { Full, Matrix, Vector };
+
+void queueCombinedWrites(MultiChannelMemorySystem& memory, SparseSIMDImage& image, CombinedWriteRange range)
+{
+    for (size_t id = 0; id < image.partitions.size(); ++id)
+    {
+        const auto& part = image.partitions[id];
+        if (!part.groups) continue;
+        const auto first = range == CombinedWriteRange::Vector ? part.storage.input / 32 : 0;
+        auto end = image.bursts[id].size();
+        if (range == CombinedWriteRange::Matrix) end = part.storage.input / 32;
+        if (range == CombinedWriteRange::Vector) end = part.storage.output / 32;
+        for (size_t burst = first; burst < end; ++burst)
+            if (!memory.addTransaction(true, SparsePIM::bankAddress(part.storage, burst * 32),
+                                       &image.bursts[id][burst]))
+                throw std::runtime_error("Sparse SIMD setup write rejected");
+    }
+}
+
+struct CombinedOutput
+{
+    SparseSIMD::Stats stats;
+    uint64_t readback = 0;
+    std::vector<fp16> values;
+};
+
+CombinedOutput executeCombined(MultiChannelMemorySystem& memory, const SparseSIMDImage& image,
+                               const SparseSIMD::Options& options, bool scheduling)
+{
+    memory.setSparseSchedulingEnabled(scheduling);
+    memory.submitSparseSIMD(image, options);
+    drainSparseMemory(memory);
+    const auto readBegin = memory.currentClockCycle;
+    std::vector<std::vector<BurstType>> outputs(image.partitions.size());
+    size_t rowCount = 0;
+    for (size_t id = 0; id < image.partitions.size(); ++id)
+    {
+        const auto& p = image.partitions[id];
+        rowCount += p.rowIds.size();
+        outputs[id].resize(p.groups);
+        for (unsigned group = 0; group < p.groups; ++group)
+            if (!memory.addTransaction(false, SparsePIM::bankAddress(p.storage, p.storage.output + group * 32ULL),
+                                       &outputs[id][group]))
+                throw std::runtime_error("Sparse SIMD readback rejected");
+    }
+    drainSparseMemory(memory);
+    CombinedOutput result{memory.sparseSIMD()->stats(), memory.currentClockCycle - readBegin,
+                          std::vector<fp16>(rowCount)};
+    std::vector<bool> written(rowCount);
+    for (size_t id = 0; id < image.partitions.size(); ++id)
+        for (size_t local = 0; local < image.partitions[id].rowIds.size(); ++local)
+        {
+            const auto row = image.partitions[id].rowIds[local];
+            if (row >= rowCount || written[row])
+                throw std::runtime_error("Invalid or duplicate SIMD output row");
+            written[row] = true;
+            result.values[row] = outputs[id][local / 16].fp16Data_[local % 16];
+        }
+    return result;
+}
+
 CombinedResult runCombined(const SparseMatrixCSR& matrix, const BenchmarkSpec& spec,
                            SparseMappingPolicy mapping, const SparseSIMD::Options& options,
                            bool scheduling, bool groupRows = false)
 {
-    auto& db = ConfigurationDB::getDB(); db.initialize();
-    db.updatefromFile("ini/HBM2_samsung_2M_16B_x64.ini"); db.updatefromFile(spec.system_config);
-    const uint64_t rankMB = uint64_t(getConfigParam(UINT,"NUM_ROWS"))*getConfigParam(UINT,"NUM_COLS")*
-        getConfigParam(UINT,"NUM_BANKS")*getConfigParam(UINT,"JEDEC_DATA_BUS_BITS")/8/(1ULL<<20);
-    const unsigned channels = getConfigParam(UINT,"NUM_CHANS");
-    auto memory = std::make_shared<MultiChannelMemorySystem>(
-        "ini/HBM2_samsung_2M_16B_x64.ini",spec.system_config,".",spec.name+"_combined",rankMB*channels);
+    auto memory = makeCombinedMemory(spec);
     std::vector<fp16> x(matrix.numCols);
-    for (uint32_t col=0;col<matrix.numCols;++col)
-        x[col]=convertF2H(static_cast<float>(static_cast<int>(col%13)-6)/7.0f);
-    auto image=compileSparseSIMD(matrix,x,mapping,groupRows);
-    for (size_t block=0;block<image.partitions.size();++block)
-        for (size_t burst=0;burst<image.bursts[block].size();++burst)
-            EXPECT_TRUE(memory->addTransaction(true,
-                SparsePIM::bankAddress(image.partitions[block].storage,burst*32),&image.bursts[block][burst]));
+    for (uint32_t col = 0; col < matrix.numCols; ++col)
+        x[col] = convertF2H(static_cast<float>(static_cast<int>(col % 13) - 6) / 7.0f);
+    auto image = compileSparseSIMD(matrix, x, mapping, groupRows);
+    queueCombinedWrites(*memory, image, CombinedWriteRange::Full);
     drainSparseMemory(*memory);
     CombinedResult result;
-    result.setup=memory->currentClockCycle;
-    const auto before=activitySnapshot(*memory);
-    const auto begin=memory->currentClockCycle;
-    memory->setSparseSchedulingEnabled(scheduling);
-    memory->submitSparseSIMD(image,options);
-    drainSparseMemory(*memory);
-    result.stats=memory->sparseSIMD()->stats();
-    // Readback is part of recurring SpMV time for every configuration.
-    const auto readBegin=memory->currentClockCycle;
-    std::vector<std::vector<BurstType>> outputs(image.partitions.size());
-    for (size_t id=0;id<image.partitions.size();++id) {
-        const auto& p=image.partitions[id]; outputs[id].resize(p.groups);
-        for (unsigned group=0;group<p.groups;++group)
-            EXPECT_TRUE(memory->addTransaction(false,SparsePIM::bankAddress(p.storage,p.storage.output+group*32ULL),&outputs[id][group]));
-    }
-    drainSparseMemory(*memory);
-    result.readback=memory->currentClockCycle-readBegin;
-    result.cycles=memory->currentClockCycle-begin;
-    const auto after=activitySnapshot(*memory);
+    result.setup = memory->currentClockCycle;
+    const auto before = activitySnapshot(*memory);
+    const auto begin = memory->currentClockCycle;
+    const auto device = executeCombined(*memory, image, options, scheduling);
+    result.stats = device.stats;
+    result.readback = device.readback;
+    result.cycles = memory->currentClockCycle - begin;
+    const auto after = activitySnapshot(*memory);
     result.activity.reads=after.reads-before.reads; result.activity.writes=after.writes-before.writes;
     result.activity.activates=after.activates-before.activates;
     result.activity.precharges=after.precharges-before.precharges; result.activity.refreshes=after.refreshes-before.refreshes;
-    const auto expected=sparseSIMDReference(matrix,x);
-    std::vector<unsigned> written(matrix.numRows,0);
-    for (size_t id=0;id<image.partitions.size();++id)
-        for (size_t local=0;local<image.partitions[id].rowIds.size();++local) {
-            const auto row=image.partitions[id].rowIds[local]; ++written[row];
-            EXPECT_FLOAT_EQ(convertH2F(outputs[id][local/16].fp16Data_[local%16]),convertH2F(expected[row])) << "row="<<row;
-        }
-    for (auto count : written) EXPECT_EQ(count,1U);
+    const auto expected = sparseSIMDReference(matrix, x, options.fp32Accumulation);
+    for (uint32_t row = 0; row < matrix.numRows; ++row)
+    {
+        EXPECT_TRUE(std::isfinite(convertH2F(expected[row]))) << "FP16 overflow at row " << row;
+        EXPECT_FLOAT_EQ(convertH2F(device.values[row]), convertH2F(expected[row])) << "row=" << row;
+    }
     EXPECT_EQ(result.stats.usefulMacs,matrix.nnz());
     EXPECT_EQ(result.stats.completedRows,matrix.numRows);
     for (const auto* channel:memory->channels)
@@ -871,10 +925,13 @@ CombinedResult runCombined(const SparseMatrixCSR& matrix, const BenchmarkSpec& s
     const auto model=SparsePIMEnergyModel::load(envString("SPMV_COMBINED_ENERGY_MODEL",
         "data/sparse_matrices/combined_energy_example.txt"));
     const double ns=result.cycles*getConfigParam(FLOAT,"tCK");
-    result.dramPJ=model.dramPJ(result.activity,ns,channels*getConfigParam(UINT,"NUM_RANKS"));
+    result.dramPJ=model.dramPJ(result.activity,ns,memory->channels.size()*getConfigParam(UINT,"NUM_RANKS"));
     SparsePIM::Stats events; events.macs=result.stats.laneMacs; events.instructions=result.stats.instructions;
+    // The lane-predication branch charges a check at one tenth of a lane MAC.
+    const double predicationPJ = result.stats.predicationChecks * (0.1 * model.macPJ);
     result.pimPJ=model.pimPJ(events,ns,image.partitions.size(),options.control==SparsePIMPolicy::Independent)+
-        result.stats.gatherOps*16*model.gatherPJ+(scheduling?ns*channels*model.schedulerMW:0);
+        result.stats.gatherOps*16*model.gatherPJ+(scheduling?ns*memory->channels.size()*model.schedulerMW:0)+
+        predicationPJ;
     result.model=model.name;
     return result;
 }
@@ -894,20 +951,27 @@ void printCombined(const SparseMatrixCSR& matrix,const BenchmarkSpec& spec,
         <<r.stats.laneMacs<<','<<r.stats.usefulMacs<<','<<r.stats.memoryWait<<','<<r.stats.barrierWait<<','
         <<r.stats.queueWait<<','<<r.stats.maxGroupLead<<','<<r.stats.tileLoads<<','<<r.stats.tileHits<<','
         <<r.stats.inputReads<<','<<r.reordered<<','<<r.dramPJ<<','<<r.pimPJ<<','<<r.dramPJ+r.pimPJ<<','
-        <<(ns?(r.dramPJ+r.pimPJ)/ns:0)<<','<<r.model<<std::endl;
+        <<(ns?(r.dramPJ+r.pimPJ)/ns:0)<<','<<r.model<<','
+        <<(options.lanePredication?"on":"off")<<','<<r.stats.predicationChecks<<std::endl;
 }
 
 TEST(CombinedSparseBenchmark, configured_case)
 {
     const auto spec=specFromEnvironment();
-    ASSERT_GT(spec.rows,0U); ASSERT_GT(spec.cols,0U);
-    const auto original=makeMatrix(spec);
-    std::vector<SparseCOOEntry> entries;
-    for (uint32_t row=0;row<original.rows;++row)
-        for (uint32_t k=original.row_ptr[row];k<original.row_ptr[row+1];++k)
-            entries.push_back({row,original.col_idx[k],original.values[k]});
-    const auto matrix=SparseMatrixCSR::fromCOO(original.rows,original.cols,entries);
+    const auto path = envString("SPMV_MATRIX_MARKET", "");
+    const auto matrix = [&] {
+        if (!path.empty()) return SparseMatrixCSR::loadMatrixMarket(path);
+        if (!spec.rows || !spec.cols) throw std::invalid_argument("Matrix dimensions must be positive");
+        const auto original = makeMatrix(spec);
+        std::vector<SparseCOOEntry> entries;
+        for (uint32_t row = 0; row < original.rows; ++row)
+            for (uint32_t k = original.row_ptr[row]; k < original.row_ptr[row + 1]; ++k)
+                entries.push_back({row, original.col_idx[k], original.values[k]});
+        return SparseMatrixCSR::fromCOO(original.rows, original.cols, entries);
+    }();
     const bool sweep=envUnsigned("SPMV_SWEEP",0)!=0;
+    const auto predication = envString("SPMV_LANE_PREDICATION", "off");
+    ASSERT_TRUE(predication == "off" || predication == "on");
     ASSERT_TRUE(envString("SPMV_CONTROL","independent")=="independent" || envString("SPMV_CONTROL","independent")=="lockstep");
     ASSERT_TRUE(envString("SPMV_GATHER","adaptive")=="on" || envString("SPMV_GATHER","adaptive")=="off" ||
                 envString("SPMV_GATHER","adaptive")=="adaptive");
@@ -925,10 +989,108 @@ TEST(CombinedSparseBenchmark, configured_case)
                     SparseSIMD::Options options;
                     options.control=independent?SparsePIMPolicy::Independent:SparsePIMPolicy::Lockstep;
                     options.gather=gather!="off"; options.demandGather=gather=="adaptive"; options.macCycles=envUnsigned("SPMV_PIM_MAC_CYCLES",1);
+                    options.lanePredication = predication == "on";
                     const auto result=runCombined(matrix,spec,mapping,options,scheduling,grouped);
                     printCombined(matrix,spec,mapping,options,scheduling,result,grouped);
                 }
 
+}
+
+TEST(CombinedPageRankBenchmark, configured_graph)
+{
+    const auto path = envString("PAGERANK_GRAPH", "");
+    if (path.empty()) GTEST_SKIP() << "Set PAGERANK_GRAPH to a SNAP edge list";
+    const auto graph = PageRankGraph::loadGraph(path);
+    const auto spec = specFromEnvironment();
+    const auto iterations = envUnsigned("PAGERANK_ITERATIONS", 3);
+    ASSERT_GT(iterations, 0U);
+    const auto mappingName = envString("SPMV_MAPPING", "round-robin");
+    const bool grouped = mappingName == "simd-aware";
+    const auto mapping = grouped ? SparseMappingPolicy::BANK_AWARE : parseSparseMappingPolicy(mappingName);
+    const auto control = envString("SPMV_CONTROL", "lockstep");
+    const auto gather = envString("SPMV_GATHER", "off");
+    const auto scheduler = envString("SPMV_SCHEDULER", "baseline");
+    const auto predication = envString("SPMV_LANE_PREDICATION", "off");
+    ASSERT_TRUE(control == "lockstep" || control == "independent");
+    ASSERT_TRUE(gather == "off" || gather == "adaptive" || gather == "on");
+    ASSERT_TRUE(scheduler == "baseline" || scheduler == "sparse");
+    ASSERT_TRUE(predication == "off" || predication == "on");
+    SparseSIMD::Options options;
+    options.control = control == "lockstep" ? SparsePIMPolicy::Lockstep : SparsePIMPolicy::Independent;
+    options.gather = gather != "off";
+    options.demandGather = gather == "adaptive";
+    options.macCycles = envUnsigned("SPMV_PIM_MAC_CYCLES", 1);
+    options.lanePredication = predication == "on";
+    // High-indegree vertices lose small contributions with an FP16 accumulator.
+    options.fp32Accumulation = true;
+
+    // A(row, source) = 1 / outdegree(source). The simulator multiplies by N * rank,
+    // so uniform initialization is exactly 1 even for graphs with millions of vertices.
+    std::vector<SparseCOOEntry> entries;
+    entries.reserve(graph.sources.size());
+    for (uint32_t row = 0; row < graph.nodes; ++row)
+        for (uint32_t k = graph.rowPtr[row]; k < graph.rowPtr[row + 1]; ++k)
+        {
+            const auto source = graph.sources[k];
+            entries.push_back({row, source, 1.0f / graph.degree[source]});
+        }
+    const auto matrix = SparseMatrixCSR::fromCOO(graph.nodes, graph.nodes, entries);
+    std::vector<fp16> scores(graph.nodes, convertF2H(1.0f));
+    std::vector<double> reference(graph.nodes, 1.0 / graph.nodes);
+    auto memory = makeCombinedMemory(spec);
+    auto image = compileSparseSIMD(matrix, scores, mapping, grouped);
+    queueCombinedWrites(*memory, image, CombinedWriteRange::Matrix);
+    drainSparseMemory(*memory);
+    const auto setup = memory->currentClockCycle;
+    std::cout << "PAGERANK_SETUP,cycles=" << setup << std::endl;
+
+    const double damping = 0.85;
+    const double clockNS = getConfigParam(FLOAT, "tCK");
+    for (unsigned iteration = 1; iteration <= iterations; ++iteration)
+    {
+        const auto begin = memory->currentClockCycle;
+        for (size_t id = 0; id < image.partitions.size(); ++id)
+        {
+            const auto& p = image.partitions[id];
+            if (!p.groups) continue;
+            for (uint32_t col = 0; col < graph.nodes; ++col)
+                image.bursts[id][p.storage.input / 32 + col / 16].fp16Data_[col % 16] = scores[col];
+        }
+        queueCombinedWrites(*memory, image, CombinedWriteRange::Vector);
+        drainSparseMemory(*memory);
+        const auto staging = memory->currentClockCycle - begin;
+        const auto result = executeCombined(*memory, image, options, scheduler == "sparse");
+        const auto cycles = memory->currentClockCycle - begin;
+        ASSERT_EQ(result.stats.usefulMacs, matrix.nnz());
+        ASSERT_EQ(result.stats.completedRows, graph.nodes);
+        const auto expected = sparseSIMDReference(matrix, scores, options.fp32Accumulation);
+        reference = PageRankGraph::referenceStep(graph, reference, damping);
+        double dangling = 0;
+        for (uint32_t row = 0; row < graph.nodes; ++row)
+            if (!graph.degree[row]) dangling += convertH2F(scores[row]);
+        const double base = 1.0 - damping + damping * dangling / graph.nodes;
+        double error = 0, mass = 0;
+        for (uint32_t row = 0; row < graph.nodes; ++row)
+        {
+            const float value = convertH2F(result.values[row]);
+            ASSERT_EQ(value, convertH2F(expected[row])) << "row=" << row;
+            scores[row] = convertF2H(base + damping * value);
+            const double score = double(convertH2F(scores[row])) / graph.nodes;
+            ASSERT_TRUE(std::isfinite(score) && score >= 0) << "row=" << row;
+            error += std::abs(score - reference[row]);
+            mass += score;
+        }
+        ASSERT_LE(error, 0.02) << "PageRank L1 error against FP64 reference";
+        std::cout << std::setprecision(12)
+                  << "PAGERANK_COMBINED_RESULT," << spec.name << ',' << iteration << ','
+                  << graph.nodes << ',' << graph.sources.size() << ',' << matrix.nnz() << ','
+                  << mappingName << ',' << control << ',' << gather << ',' << scheduler << ','
+                  << setup << ',' << staging << ',' << cycles - staging - result.readback << ','
+                  << result.readback << ',' << cycles << ',' << cycles * clockNS << ','
+                  << error << ',' << mass << ',' << predication << ','
+                  << result.stats.vectorMacs << ',' << result.stats.laneMacs << ','
+                  << result.stats.predicationChecks << ",FP32" << std::endl;
+    }
 }
 
 TEST(CombinedSparseControl, all_policies_handle_tiles_empty_rows_and_tails)
@@ -963,6 +1125,31 @@ TEST(CombinedSparseControl, empty_matrix_has_defined_results)
     const auto result=runCombined(matrix,spec,SparseMappingPolicy::BANK_AWARE,options,true);
     EXPECT_EQ(result.stats.vectorMacs,0U);
     EXPECT_EQ(result.stats.completedRows,5U);
+}
+
+TEST(CombinedSparseControl, lane_predication_preserves_results_and_timing)
+{
+    const auto matrix = SparseMatrixCSR::fromCOO(17, 129, {{0, 6, 1}, {0, 128, 2},
+                                                          {1, 0, 3}, {16, 128, 4}});
+    const BenchmarkSpec spec{"test", "lane_predication", 17, 129, "uniform", 1, "csr",
+                             "system_hbm_1ch.ini", 4, 570};
+    for (bool fp32 : {false, true})
+    {
+        SparseSIMD::Options options;
+        options.control = SparsePIMPolicy::Lockstep;
+        options.gather = false;
+        options.fp32Accumulation = fp32;
+        const auto baseline = runCombined(matrix, spec, SparseMappingPolicy::ROUND_ROBIN, options, false);
+        options.lanePredication = true;
+        const auto predicated = runCombined(matrix, spec, SparseMappingPolicy::ROUND_ROBIN, options, false);
+        EXPECT_EQ(baseline.stats.laneMacs, baseline.stats.vectorMacs * 16);
+        EXPECT_EQ(predicated.stats.laneMacs, 3U);
+        EXPECT_EQ(predicated.stats.predicationChecks, baseline.stats.laneMacs);
+        EXPECT_EQ(predicated.stats.vectorMacs, baseline.stats.vectorMacs);
+        EXPECT_EQ(predicated.activity.reads, baseline.activity.reads);
+        EXPECT_EQ(predicated.activity.writes, baseline.activity.writes);
+        EXPECT_EQ(predicated.cycles, baseline.cycles);
+    }
 }
 } // namespace
 

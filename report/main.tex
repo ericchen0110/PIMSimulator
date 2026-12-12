@@ -1,0 +1,274 @@
+\documentclass[10pt,letterpaper,twocolumn]{article}
+\usepackage[letterpaper,top=.80in,bottom=.80in,left=.75in,right=.75in,headheight=12pt,headsep=14pt]{geometry}
+\usepackage{mathptmx,graphicx,amsmath,booktabs,url,fancyhdr,caption}
+\usepackage[final]{microtype}
+\setlength{\columnsep}{.25in}
+\setlength{\parindent}{1em}
+\setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
+\setlength{\intextsep}{9pt plus 2pt minus 2pt}
+\captionsetup{font=small,labelfont=bf,justification=raggedright,singlelinecheck=false,skip=4pt}
+\captionsetup[table]{position=top}
+\pagestyle{fancy}\fancyhf{}
+\renewcommand{\headrulewidth}{0pt}
+\fancyhead[L]{\small\itshape Accelerating Sparse Matrix--Vector Multiplication in HBM-PIM}
+\fancyhead[R]{\small Greco, Han, Chen, Xu, and Zhang}
+\fancyfoot[C]{\small\thepage}
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{0pt}{-10pt plus -2pt minus -2pt}{4pt}{\normalfont\large\bfseries}}
+\renewcommand\subsection{\@startsection{subsection}{2}{0pt}{-8pt plus -2pt minus -1pt}{3pt}{\normalfont\fontsize{11}{12}\selectfont\bfseries}}
+\makeatother
+\newcommand{\fig}[2]{\begin{figure}[!ht]\centering\includegraphics[width=\linewidth]{figures/#1.pdf}\caption{#2}\label{fig:#1}\end{figure}}
+\newcommand{\lead}[1]{\par\smallskip\noindent\textbf{#1.}\enspace}
+\newcommand{\x}{\ensuremath{\times}}
+
+\raggedbottom
+\hyphenation{PageRank}
+\begin{document}
+\twocolumn[\begin{center}
+{\LARGE\bfseries Accelerating Sparse Matrix--Vector Multiplication\\[2pt] in HBM Processing-in-Memory\par}
+\vspace{7pt}
+{\large Matteo Greco\qquad Evan Han\qquad Junze Chen\qquad Hua Xu\qquad Jingjing Zhang\par}
+\vspace{3pt}
+University of Michigan\quad $\cdot$\quad EECS 570 Final Project\quad $\cdot$\quad Fall 2026
+\end{center}\vspace{6pt}]
+\thispagestyle{plain}
+\section*{Abstract}
+Sparse matrix--vector multiplication (SpMV) exposes a mismatch between regular SIMD execution and irregular data access. Even when a matrix stores only nonzeros, rows that touch different parts of the input vector leave lanes idle and force neighboring processing blocks to wait. We extend Samsung's PIMSimulator to compare five optimizations on a common sparse execution engine. Across 30 synthetic cases, indexed gather delivers the largest individual geometric-mean speedup (1.44\x), while independent block control improves every case (1.34\x). Per-lane predication eliminates 83.5\% of lane operations on a geometric-mean basis without changing runtime. Our combined design groups rows for bank-aware placement, fetches vector data on demand, and lets blocks advance independently under sparse-aware scheduling. It achieves a 2.69\x{} geometric-mean speedup and reduces estimated energy by 70.6\% relative to a lockstep sparse baseline. On the Stanford web graph, three PageRank iterations run 2.30\x{} faster. The largest gains occur when placement reduces both padding and vector traffic.
+
+\section{Introduction}
+Computing a weighted sum over the incoming links of a web page requires little arithmetic per link. Finding the score at the other end of each link can be much more expensive. The same imbalance occurs in graph neural network aggregation and iterative sparse solvers. For $y=Ax$, each nonzero contributes one multiply and one add, yet the processor must obtain the value, identify its column, and access the corresponding element of $x$. Even an ideal stream of FP16 values with 16-bit local indices supplies only half a floating-point operation per byte before vector and output traffic.
+
+Processing-in-memory (PIM) brings arithmetic close to the banks of high-bandwidth memory (HBM) to exploit internal bandwidth~\cite{lee}. Its regular execution model works well when neighboring lanes consume consecutive elements and blocks finish at similar times. Sparse matrices violate both assumptions. A short row may leave its block waiting longer than it computes. Two rows of equal length can also make poor neighbors if they touch disjoint regions of $x$.
+
+We ask which changes to the PIM datapath, control, memory scheduler, and data placement improve SpMV, and when their benefits overlap. We compare five individual changes and fixed combinations in a shared simulator. We track arithmetic work, memory traffic, and latency separately.
+
+\section{Background and Related Work}
+\subsection{Bank-level parallelism}
+Samsung's programmable PIM design exploits bank-level parallelism in commercial DRAM~\cite{lee}. We build on the open PIMSimulator model~\cite{sim}. Each of the eight PIM blocks in a modeled HBM rank serves a pair of banks (Figure~\ref{fig:rank}). A 32-byte burst supplies sixteen FP16 operands. The command register file defines a shared program, while local registers hold operands and partial sums. The host places data and reads results. Blocks have no direct path for exchanging partial sums.
+
+\fig{rank}{One modeled rank. Each block operates on its own bank pair. Shared control couples execution across all eight blocks.}
+
+\subsection{Moving graph computation near memory}
+Tesseract places programmable cores near partitions of stacked memory and provides communication between them for graph processing~\cite{ahn}. Its design shows why placement and communication must be considered together for irregular graphs. We use a more restrictive organization. A complete output row belongs to one block, so the host can recover the original output order without a reduction across banks. The cost is replication of the input vector and limited parallelism within a single long row.
+
+\subsection{Prior SpMV architectures}
+SparseP studies compressed formats, load balancing, and one- and two-dimensional partitioning on a real UPMEM system~\cite{giannoula}. Its partitioning choices expose a tradeoff between balanced work and data transfer. In our SIMD setting, counting nonzeros alone misses an additional cost. Within a tile, the lane with the most entries determines how long all lanes occupy the datapath.
+
+SparsePIM addresses HBM-based SpMV with a DRAM row-aligned format, clustered column groups, and bank-group accumulators~\cite{kang}. SparsePIM+ further distributes accumulation between bank groups and the logic die~\cite{plus}. Both combine partial products across partitions. We instead preserve row ownership and investigate what can be gained by changing which rows share a SIMD group, which input bursts a block retains, and when it can advance. We compare against a common simulated PIM baseline, so our speedups measure gains within HBM-PIM.
+
+\subsection{Memory scheduling}
+Rixner et al. show how a controller can exploit DRAM locality by changing the order of memory requests~\cite{rixner}. We apply this idea at transaction admission, where the controller also knows whether a request supplies an index, a value, or a vector operand. The key question for PIM is whether enough independent requests reach that queue at once to give the scheduler a choice.
+
+\section{Architectural Design}
+\subsection{Common sparse execution engine}
+We start from compressed sparse row (CSR) input. Row pointers delimit ranges of values and column indices. A row $i$ computes
+\begin{equation}
+ y_i=\sum_{k=\mathrm{ptr}[i]}^{\mathrm{ptr}[i+1]-1}
+       \mathrm{val}[k]\,x_{\mathrm{col}[k]}.
+\end{equation}
+The host assigns rows to workers identified by channel, rank, and PIM block. A worker packs up to 16 rows into a group with one output per lane. It partitions the input vector into 128-element tiles. Each nonempty tile of a group has a header followed by pairs of index and value bursts. A lane with no entry left in that tile supplies a zero. The block accumulates across tiles and stores the group's outputs in a single burst.
+
+Let $n_{it}$ denote the number of nonzeros from row $i$ in tile $t$. For a group $G$, the number of vector multiply--accumulate (MAC) instructions is
+\begin{equation}
+ M(G)=\sum_{t}\max_{i\in G} n_{it}.
+ \label{eq:cost}
+\end{equation}
+Each instruction reserves 16 lanes. The sum of per-tile maxima can greatly exceed the maximum total row length. For example, if two rows each have four entries in separate tiles, they need eight steps together. Pairing rows that use the same tile can reduce that count to four.
+
+The baseline assigns rows round-robin, synchronizes blocks within each rank, and reads vector operands directly. It already coalesces accesses to the same burst within an instruction. This baseline isolates the benefits of our changes after sparse packing, without crediting them for replacing a dense matrix with CSR.
+
+\subsection{Indexed gather}
+The individual design adds a register for sixteen 16-bit indices. A load-index operation (\texttt{LDIDX}) supplies one local column index per lane. A sparse MAC (\texttt{SPMAC}) selects the indexed operands from the input register file, multiplies them by the corresponding matrix values, and accumulates into the row sums. With $j$ denoting a lane, the operation is
+\[
+ a_j \leftarrow a_j + v_j\,X[\mathrm{IDX}_j].
+\]
+The tile base identifies the window of $x$ and seven bits select an element within it. A separate high bit marks structural entries for statistics.
+
+In the individual configuration, a tile miss fetches eight 32-byte bursts into a 128-element register file. Subsequent operations on that tile reuse the loaded values. This design exchanges repeated reads for a fixed refill cost and a lane selection network. A row group that touches only one burst of a tile can therefore pay for seven unnecessary reads. Section~\ref{sec:combined} describes how we limit this overhead.
+
+\subsection{Independent PIM block control}
+In lockstep mode, a rank releases blocks together at operand-pair, tile, and row-group boundaries. A late vector fetch can delay every active neighbor. We give each block a local program counter, group and tile positions, operand state, accumulators, and a flag for an outstanding request. A completion callback marks the block ready to advance. If the controller queue is full, the block retries on a later cycle.
+
+\fig{control}{Two illustrative work phases. Under lockstep, block 0 waits for block 1 after A. Independent control overlaps the longer portions of A and B. Bar lengths are schematic.}
+
+Independent control removes cross-block barriers while preserving operand order within each block. It does not relax DRAM timing constraints or give each block a private memory channel. Figure~\ref{fig:control} shows why the benefit depends on which block is slow. If a single block dominates every phase, removing its neighbors' waits may barely change rank completion time.
+
+\subsection{Per-lane predication}
+A 16-bit mask tests both multiplicands in every lane. If either operand is zero, the corresponding accumulator retains its prior value. This suppresses MACs on padding and on structural entries paired with a zero vector value. The instruction still occupies the same slot and reads the same operands. We therefore count executed lane MACs separately from vector instructions and structural nonzeros. Predication can save switching activity even when the time to complete a group stays constant.
+
+\subsection{Sparse-aware memory scheduling}
+The scheduler inspects transactions before admission to the DRAM command queue. It favors requests to open rows when the target bank has room and queued commands do not conflict. Among row hits it considers request type, progress through the same dependency chain, and age. At 1,024 controller cycles, the oldest eligible overdue request takes priority to bound starvation.
+
+The controller preserves ordering across control and barrier boundaries and prevents an access from passing an earlier conflicting write or a write from passing a read to the same address. The scheduler changes request order while leaving operand generation and the DRAM command timing model intact.
+
+\subsection{Bank-aware row mapping}
+The individual mapper estimates the cost of a nonempty row with $n_i$ entries as $3\lceil n_i/16\rceil+1$. The estimate assigns three operations to each segment and one to result storage. We use it only to rank placement choices. The mapper sorts rows by descending cost and assigns each to the least-loaded worker, breaking ties by segment count and then row count. Within each worker it places rows with more segments first. This balances a scalar estimate of row work, but ignores the distribution across tiles in Equation~\ref{eq:cost}.
+
+\fig{grouping}{Bank-aware mapping example with two lanes per group. Rows 0 and 1 use tile 0, while rows 2 and 3 use tile 1. Grouping neighbors removes padding. A dash denotes an unused tile.}
+
+\subsection{Combined design}\label{sec:combined}
+We refine two of the five optimizations during integration. \textbf{Bank-aware mapping} first sorts rows by length, preserving input order among ties. It forms groups of 16 before assignment and places each group on the least-loaded worker. For $T(G)$ nonempty tiles, its score is $2+9T(G)+3M(G)$. The constant covers group overhead, the tile term approximates header and refill work, and the last term reflects the longest lane in each tile. Figure~\ref{fig:grouping} illustrates how grouping nearby rows can preserve locality. The sorter has no direct measure of column similarity, so this benefit depends on row order.
+
+\textbf{Indexed gather} now loads bursts on demand. A valid bit for each of eight bursts records what is resident. The block uses the indices to identify missing bursts, fetches them, and retains them until the tile changes. This keeps reuse without requiring a full refill on every tile change.
+
+The combined design uses both refinements with independent block control and sparse-aware scheduling. It leaves per-lane predication disabled. We also evaluate enabling predication on top of this configuration to measure the remaining opportunity for arithmetic savings.
+
+\section{Experimental Methodology}
+\subsection{Simulation and workloads}
+We extend Samsung's cycle-level PIMSimulator~\cite{sim} with data storage enabled. Table~\ref{tab:system} summarizes the model. Each block has at most one sparse request in flight. We use the same MAC latency across profiles and compare each individual optimization with all other settings held at baseline.
+
+\begin{table}[!ht]
+\caption{Simulated hardware and execution parameters.}\label{tab:system}
+\centering\small
+\begin{tabular*}{\linewidth}{@{}l@{\extracolsep{\fill}}l@{}}
+\toprule
+Parameter & Setting\\\midrule
+HBM2 clock period & 1 ns\\
+Channels & 16 default, 1 and 64 for scaling\\
+Rank organization & 1 per channel, 16 banks, 8 blocks\\
+DRAM timing & $t_{\rm RCD}=14$, $t_{\rm RP}=14$, $t_{\rm RAS}=33$ cycles\\
+Row policy and queues & Open page, 64 entries per queue\\
+SIMD datapath & 16 FP16 lanes, 1-cycle MAC\\
+Vector tile & 128 elements, 8 bursts\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\lead{Synthetic inputs}The 30 benchmark cases vary matrix size (256 to 16,384 rows), density, locality, skew, application proxy, input format label, and channel count. We use the supplied deterministic seeds. The density series fixes the dimensions at $1{,}024\times1{,}024$ and varies the number of entries per row from 1 to 102. All cases use the same tiled execution format. Several sweeps share a reference input. We report both the full suite and a sensitivity check that counts each distinct input and channel combination once.
+
+\lead{Configuration sweep}We compare four placements (round-robin, contiguous row ranges, individual bank-aware, and grouped bank-aware), two control modes, three gather modes (off, full tile, and on demand), and two schedulers. This gives 48 configurations per case, or 1,440 observations. Predication is off in this sweep. We rerun all five individual profiles, baseline, and combined on the same 30 cases, then test the combined profile with predication enabled.
+
+\lead{Real inputs}We use SuiteSparse matrices~\cite{davis} with 64 channels and run three PageRank iterations on the Stanford web graph~\cite{stanford} with 16 channels. For SpMV, the input $x_j=((j\bmod 13)-6)/7$ includes zeros. This matters for predication because even a stored entry can multiply by zero. Each PageRank step multiplies a sparse transition matrix by the score vector, with damping of 0.85 and a uniform initial distribution. The graph contains 281,903 vertices and 2,312,497 directed edges. The fixed iteration count measures repeated SpMV rather than convergence.
+
+\subsection{Validation and metrics}
+SpMV uses FP16 operands and accumulation. We check every output against a CPU reference at the same precision, then verify row and nonzero counts. PageRank scales scores by the vertex count and accumulates in FP32. Each iteration must match the mixed-precision reference and have $L_1$ error at most 0.02 against FP64.
+
+We report speedup $C_{\rm base}/C_{\rm test}$ and geometric means of per-case ratios. Recurring cycles include execution and readback, plus updated vector staging for PageRank. We separately include initial device loading to estimate first-use performance. Host preprocessing, damping, and dangling-node updates are outside both intervals.
+
+\lead{Energy model}We sum event counts times assumed energy per event and add static power times simulated duration. The model charges 100, 120, 200, and 80 pJ per read, write, activation, and precharge, respectively. A lane MAC costs 4 pJ, a predication check 0.4 pJ, and a gather selection 0.1 pJ per lane. Average power is energy divided by runtime. The coefficients are uncalibrated. We report energy and power ratios only for SpMV, where event counters cover the measured interval.
+
+\section{Results and Analysis}
+\subsection{Which individual changes help?}
+Table~\ref{tab:profiles} compares individual changes using the same tiled baseline. Indexed gather delivers the highest individual geometric mean. Independent control is the most consistent. The two improve performance for different reasons.
+
+\begin{table}[!ht]
+\caption{Matched results across 30 synthetic cases. Speedup, estimated energy ($E$), and estimated average power ($P$) are geometric means relative to baseline. Wins count strictly faster cases.}\label{tab:profiles}
+\centering\small
+\begin{tabular*}{\linewidth}{@{}l@{\extracolsep{\fill}}rrrr@{}}
+\toprule
+Configuration & Speedup & Wins & $E$ & $P$\\\midrule
+Baseline & 1.00\x & --- & 100\% & 100\%\\
+Indexed gather & 1.44\x & 25 & 85.4\% & 122.6\%\\
+Independent control & 1.34\x & 30 & 99.3\% & 133.0\%\\
+Per-lane predication & 1.00\x & 0 & 97.9\% & 97.9\%\\
+Sparse scheduling & 1.00\x & 0 & 100.0\% & 100.0\%\\
+Bank-aware mapping & 1.00\x & 6 & 107.8\% & 107.7\%\\\midrule
+\textbf{Combined} & \textbf{2.69\x} & 29 & \textbf{29.4\%} & 79.1\%\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\lead{Gather depends on reuse}For the sparsest density case in Figure~\ref{fig:density}, each row has just one entry. Loading a full tile increases input reads from 1,509 to 5,296 and slows execution from 2,382 to 3,763 cycles. At 102 entries per row, the same mechanism reduces reads from 67,985 to 8,192 and cuts cycles from 54,273 to 22,721. Fetching a tile once becomes attractive as more entries reference it. The combined design reads just 4,096 vector bursts in the latter case.
+
+\fig{density}{Speedup as row length increases in a $1{,}024\times1{,}024$ matrix with uniformly distributed columns. The dashed line marks baseline performance. Points are separate experiments.}
+
+\lead{Control reduces waiting}Independent control leaves input reads and lane MAC counts unchanged. On the $16{,}384$-row case, it eliminates 22.2 million aggregate block-cycles of barrier waits, reducing elapsed cycles from 438,249 to 248,846. The counters sum concurrent waits across many blocks, so they cannot be subtracted directly from runtime. On the heavily skewed case, one row in 32 has 128 entries and the others have four. The longest work still limits completion and independent control gains only 1.04\x.
+
+\lead{Balancing rows can increase padding}Individual bank-aware mapping improves the same heavily skewed case by 1.30\x. It also slows the social graph proxy to 0.69\x. On that input, rearranging rows increases vector MACs from 1,008 to 8,704 and input reads from 3,092 to 18,620. A balanced list of row costs can still make neighboring lanes touch different tiles. The near-neutral mean conceals six wins, one loss, and 23 ties.
+
+\lead{Scheduling needs alternatives}Sparse-aware scheduling records only two out-of-order admissions across the individual runs, both on the 256-row case. No cycle count changes. Each block waits for its current request to complete before issuing the next one. Even with multiple blocks, few eligible requests compete at the admission point. The small amount of reordering limits what we can infer about scheduling on a more aggressive request engine.
+
+\lead{Predication saves arithmetic}Predication reduces the geometric mean of executed lane MACs to 16.5\% of baseline. Estimated total energy falls by just 2.1\%. Every operand still travels through memory, and the zero checks themselves consume energy. The result illustrates why the fraction of skipped MACs is a poor estimate of whole-system energy savings.
+
+\subsection{How the optimizations interact}
+The combined profile improves 29 of 30 cases, with speedups ranging from 0.74\x{} to 18.49\x. The 256-row case is the exception. Forming groups of 16 leaves only 16 groups for 128 blocks. The baseline spreads these short rows over more blocks. Even though grouping reduces vector MACs from 201 to 32, execution plus readback increases from 673 to 908 cycles. Saving work is insufficient if too few blocks remain busy.
+
+\fig{lanes}{Structural utilization on four matrices with 16,384 nonzeros each. Utilization divides structural entries by the number of available lane slots across all vector MAC instructions.}
+
+The largest gain comes from the block-sparse matrix in Figure~\ref{fig:lanes}. Round-robin placement separates nearby rows and packs together rows that reference different vector regions. Only one in 16 lane slots contains a structural entry. Grouping rows before placement raises utilization to 100\%, reducing vector instructions from 16,384 to 1,024. Input reads fall from 28,672 to 64 and cycles fall from 27,860 to 1,507. For uniformly random columns, utilization improves from 25.1\% to 44.5\% and the speedup is only 2.02\x. The matrices have equal dimensions and nonzero counts. Their different column patterns explain why density alone is a weak predictor.
+
+\begin{table}[!ht]
+\caption{Placement choices with independent control, on-demand indexed gather, and sparse scheduling held fixed. Percentages are relative to baseline.}\label{tab:placement}
+\centering\small
+\begin{tabular*}{\linewidth}{@{}l@{\extracolsep{\fill}}rrr@{}}
+\toprule
+Placement & Speedup & Energy & Power\\\midrule
+Round-robin & 2.04\x & 69.4\% & 141.6\%\\
+Bank-aware, individual rows & 2.10\x & 74.3\% & 155.7\%\\
+Contiguous ranges & \textbf{2.84\x} & 51.3\% & 145.7\%\\
+Bank-aware, grouped rows & 2.69\x & \textbf{29.4\%} & \textbf{79.1\%}\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\lead{Choosing a fixed configuration}Table~\ref{tab:placement} isolates placement in the 48-configuration sweep. Contiguous ranges yield the best geometric-mean speedup. Grouped bank-aware placement gives up 5.4\% of that speedup but uses 42.6\% less estimated energy than contiguous placement. The latter comparison motivates the grouped placement in our combined design. All workloads use the same settings, with no per-matrix selection of favorable configurations.
+
+Holding grouped placement and scheduling fixed, replacing independent control with lockstep reduces speedup from 2.69\x{} to 2.13\x. Loading complete tiles instead of fetching bursts on demand reduces it to 2.39\x. Disabling gather entirely reduces it to 1.66\x. Switching back to baseline scheduling leaves all 30 combined runtimes unchanged. Thus, the measured gain depends primarily on grouping, data reuse, and independent progress.
+
+Adding predication to the combined design removes a further 57.8\% of executed lane MACs without changing cycles. Its incremental modeled energy saving is 1.4\%. Better grouping has already removed many of the padded operations that predication would otherwise suppress.
+
+\lead{Sensitivity to repeated cases}The format-labeled cases all pass through the same tiled converter. In addition, the density and size sweeps share an input, the random and uniform-row tests coincide, and the banded and sequential generators produce identical columns. Counting each of the 23 distinct input and channel combinations once gives 2.58\x{} for the combined design, 1.43\x{} for indexed gather, and 1.34\x{} for independent control. The ranking survives this change in weighting.
+
+\subsection{Real matrices and PageRank}
+Table~\ref{tab:real} separates recurring performance from the cost of loading the device. For SpMV, the second measure includes one load and one multiplication. For PageRank it includes one matrix load and three iterations, each with its own vector update.
+
+\begin{table*}[!t]
+\caption{Combined design on real inputs. Recurring cycles include readback. The last two columns compare modeled recurring energy and average power with baseline. PageRank records timing and accuracy only.}\label{tab:real}
+\centering\small
+\begin{tabular*}{\linewidth}{@{}l@{\extracolsep{\fill}}rrrrrrr@{}}
+\toprule
+& & \multicolumn{2}{c}{Recurring cycles} & \multicolumn{2}{c}{Speedup} & \multicolumn{2}{c}{Relative to baseline}\\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(l){7-8}
+Workload & Nonzeros & Baseline & Combined & Recurring & With setup & Energy & Power\\\midrule
+Luxembourg road network & 239,332 & 165,600 & 21,149 & 7.83\x & 1.58\x & 18.8\% & 1.47\x\\
+\texttt{mac\_econ\_fwd500} & 1,273,389 & 1,091,992 & 112,599 & 9.70\x & 2.66\x & 22.1\% & 2.14\x\\
+\texttt{cant} & 4,007,383 & 2,360,694 & 105,874 & 22.30\x & 9.10\x & 7.9\% & 1.76\x\\
+Stanford PageRank (3 steps) & 2,312,497 & 34,610,328 & 15,068,711 & 2.30\x & 2.23\x & --- & ---\\
+\bottomrule
+\end{tabular*}
+\end{table*}
+
+\fig{luxembourg}{Luxembourg SpMV with one change at a time and with the combined design. Lower values are better. The dashed line denotes the lockstep baseline.}
+
+\lead{Luxembourg}Figure~\ref{fig:luxembourg} compares all five optimizations on the same road network. Its 114,599 rows average only 2.09 entries each. In isolation, independent control achieves 1.61\x{} and bank-aware mapping 1.17\x. Indexed gather falls to 0.63\x{} as full-tile fetches raise vector reads from 447,308 to 1,113,440. Scheduling and predication leave cycles unchanged. Predication reduces executed lane MACs from 3,808,608 to 220,903, a 94.2\% reduction, but saves just 2.9\% of estimated energy. Combining the grouped placement and on-demand gather with independent control and scheduling reduces vector reads to 67,505 and cuts vector MACs from 238,038 to 40,649. These changes explain how a 7.83\x{} combined gain can coexist with a slowdown for gather alone.
+
+Initial loading costs 301,599 cycles on the combined design, over fourteen times its recurring computation and readback. For $k$ repetitions with resident data, the modeled speedup is
+\[
+ S(k)=\frac{343{,}125+165{,}600k}{301{,}599+21{,}149k}.
+\]
+It reaches 3.90\x{} at ten repetitions. Applications that change $x$ between calls must also account for vector staging.
+
+\lead{Larger matrices}The cantilever matrix \texttt{cant} contains about 64 entries per row. Its grouped execution reduces input reads from 6.73 million to 132,992. Estimated energy falls by 92.1\%, yet average power rises by 76.2\% because the work finishes in just 4.5\% of the baseline time. For \texttt{mac\_econ\_fwd500}, a macroeconomic model with 206,500 rows, the combined design cuts recurring time by 89.7\%. Initial loading takes 584,720 cycles, or 83.9\% of first-use time. This explains the gap between the 9.70\x{} recurring and 2.66\x{} first-use speedups.
+
+\lead{PageRank}The Stanford graph sees a smaller relative reduction in executed lane MACs (30.0\%) than Luxembourg (82.9\%). Updating the vector takes about 718,000 cycles per iteration in both profiles. This fixed cost constitutes 14.3\% of combined recurring time. The final $L_1$ error against FP64 is $3.61\times10^{-4}$ in both configurations. We observe the same numerical error at each iteration despite the change in row placement.
+
+\lead{Energy and power}All three real SpMV inputs consume less estimated energy but draw more average power in the combined configuration. The synthetic geometric mean shows a power reduction instead. For a fixed clock, the power ratio equals the energy ratio multiplied by speedup. For example, on Luxembourg the product $0.188\times7.83$ gives a power ratio of about 1.47. A power-constrained deployment would need to evaluate this tradeoff on its target matrices.
+
+\section{Discussion and Limitations}
+\lead{Cost of zero checks}Let $f$ be the fraction of candidate lane MACs that would be skipped. In our model, checking every lane costs one tenth of a MAC per lane. Predication therefore saves energy only when $f>0.10$, assuming traffic and timing stay fixed. Five of the 30 combined cases fall below that threshold. In the block-sparse case, grouping removes all padding and only 8.0\% of lanes multiply by zero. Here a mask costs more than the arithmetic it avoids. This suggests enabling predication selectively when the host can predict padding during packing.
+
+\lead{Scope of the model}Mapping and packing occur on the host, and the model omits their runtime. The approach is most applicable when a sparse structure is reused. Single-use workloads may see smaller gains once preprocessing and transfers are included.
+
+\lead{Hardware costs}The simulator models control flow and DRAM timing. The gather path uses 32 bytes of index storage and eight valid bits per block in addition to the 256-byte vector tile. Those counts exclude selection logic and control state. Area and achievable clock frequency remain open questions. Independent state machines, gather multiplexers, and scheduling logic could affect the critical path. In particular, assigning one cycle to a vector MAC does not establish that added selection logic can meet a 1~GHz clock.
+
+\section{Conclusion}
+Independent control improved every synthetic case. Grouping rows that share vector regions reduced padding and made indexed gather more effective. Together these changes delivered 2.69\x{} geometric-mean speedup over the lockstep sparse baseline, with 70.6\% lower estimated energy. For small matrices, the loss of block parallelism can outweigh the savings. Future work could select group sizes from tile overlap and the number of available workers.
+
+\section{Team Contributions}
+Matteo Greco implemented indexed gather, Evan Han implemented independent PIM block control, Junze Chen implemented sparse-aware memory scheduling, Hua Xu implemented per-lane predication, and Jingjing Zhang implemented bank-aware row mapping. We met frequently throughout the semester to work together on the combined implementation, benchmarking, results analysis, poster preparation, and final report.
+
+\begingroup\footnotesize
+\begin{thebibliography}{10}
+\setlength{\itemsep}{2pt}
+\bibitem{lee} S. Lee et al. Hardware Architecture and Software Stack for PIM Based on Commercial DRAM Technology: Industrial Product. In \emph{ISCA}, 2021. doi:10.1109/ISCA52012.2021.00013.
+\bibitem{sim} Samsung Advanced Institute of Technology. PIMSimulator. \url{https://github.com/SAITPublic/PIMSimulator}.
+\bibitem{ahn} J. Ahn, S. Hong, S. Yoo, O. Mutlu, and K. Choi. A Scalable Processing-in-Memory Accelerator for Parallel Graph Processing. In \emph{ISCA}, 2015.
+\bibitem{giannoula} C. Giannoula, I. Fernandez, J. G\'omez-Luna, N. Koziris, G. Goumas, and O. Mutlu. SparseP: Towards Efficient Sparse Matrix Vector Multiplication on Real Processing-In-Memory Systems. \emph{Proc. ACM Meas. Anal. Comput. Syst.}, 2022. arXiv:2201.05072.
+\bibitem{kang} T. Kang, G. Choi, T. Suh, and G. Koo. SparsePIM: An Efficient HBM-Based PIM Architecture for Sparse Matrix-Vector Multiplications. In \emph{ICS}, 2025. doi:10.1145/3721145.3735111.
+\bibitem{plus} T. Kang, N. Kim, G. Choi, T. Suh, and G. Koo. SparsePIM+: Accelerating SpMV on HBM-based PIM via Logic-Die Accumulators with Opportunistic TSV Utilization. arXiv:2612.04170, 2026.
+\bibitem{rixner} S. Rixner, W. J. Dally, U. J. Kapasi, P. Mattson, and J. D. Owens. Memory Access Scheduling. In \emph{ISCA}, 2000.
+\bibitem{davis} T. A. Davis and Y. Hu. The University of Florida Sparse Matrix Collection. \emph{ACM Trans. Math. Softw.}, 38(1), 2011. \url{https://sparse.tamu.edu/}.
+\bibitem{stanford} Stanford Network Analysis Project. Stanford Web Graph. \url{https://snap.stanford.edu/data/web-Stanford.html}.
+\end{thebibliography}
+\endgroup
+\end{document}
